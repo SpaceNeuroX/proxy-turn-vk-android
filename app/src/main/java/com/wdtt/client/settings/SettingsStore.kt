@@ -34,7 +34,8 @@ class SettingsStore(context: Context) {
         const val VK_ACCOUNT_MAX_WORKERS_PER_HASH = 10
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 9
-        const val MAX_VK_HASHES = 6
+        /** До 10 ссылок: VK даёт 10 relay на ссылку, итого до 100 потоков. */
+        const val MAX_VK_HASHES = 10
 
         /**
          * Новый список хешей: каждый мёртвый заменяется следующим свежим на

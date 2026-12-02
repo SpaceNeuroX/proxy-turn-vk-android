@@ -667,23 +667,12 @@ fun SettingsTabContent(
             }
         }
         HashesDialog(
-            hash1 = activeParts.getOrElse(0) { "" },
-            hash2 = activeParts.getOrElse(1) { "" },
-            hash3 = activeParts.getOrElse(2) { "" },
-            hash4 = activeParts.getOrElse(3) { "" },
-            hash5 = activeParts.getOrElse(4) { "" },
-            hash6 = activeParts.getOrElse(5) { "" },
+            initialHashes = activeParts,
             captchaMode = captchaModeForCheck,
             vkAnonPath = vkAnonPath,
             goDnsArg = goDnsArgForCheck,
-            onSave = { h1, h2, h3, h4, h5, h6 ->
-                val cleaned1 = stripVkUrlStatic(h1)
-                val cleaned2 = stripVkUrlStatic(h2)
-                val cleaned3 = stripVkUrlStatic(h3)
-                val cleaned4 = stripVkUrlStatic(h4)
-                val cleaned5 = stripVkUrlStatic(h5)
-                val cleaned6 = stripVkUrlStatic(h6)
-                val combined = normalizeHashes(cleaned1, cleaned2, cleaned3, cleaned4, cleaned5, cleaned6)
+            onSave = { slotValues ->
+                val combined = normalizeHashes(*slotValues.toTypedArray())
                 
                 scope.launch {
                     val currentProfileIdStr = settingsStore.currentProfileId.first()
@@ -2755,26 +2744,21 @@ private fun roundToGroup(value: Float, maxW: Float = 96f, accountMode: Boolean =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HashesDialog(
-    hash1: String,
-    hash2: String,
-    hash3: String,
-    hash4: String,
-    hash5: String = "",
-    hash6: String = "",
+    initialHashes: List<String>,
     captchaMode: String = "auto",
     vkAnonPath: String = "vkcalls",
     goDnsArg: String = "yandex",
-    onSave: (String, String, String, String, String, String) -> Unit,
+    onSave: (List<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var h1 by remember { mutableStateOf(hash1) }
-    var h2 by remember { mutableStateOf(hash2) }
-    var h3 by remember { mutableStateOf(hash3) }
-    var h4 by remember { mutableStateOf(hash4) }
-    var h5 by remember { mutableStateOf(hash5) }
-    var h6 by remember { mutableStateOf(hash6) }
+    // Слоты по числу ссылок, которые поддерживает приложение (SettingsStore.MAX_VK_HASHES).
+    val slots = remember {
+        mutableStateListOf<String>().apply {
+            addAll(List(SettingsStore.MAX_VK_HASHES) { initialHashes.getOrElse(it) { "" } })
+        }
+    }
     var isChecking by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
     var checkJob by remember { mutableStateOf<Job?>(null) }
@@ -2782,9 +2766,7 @@ fun HashesDialog(
     var menuExpanded by remember { mutableStateOf(false) }
     var vkLoginBusy by remember { mutableStateOf(false) }
 
-    val currentHashes = remember(h1, h2, h3, h4, h5, h6) {
-        listOf(h1, h2, h3, h4, h5, h6).map { stripVkUrlStatic(it) }
-    }
+    val currentHashes = slots.map { stripVkUrlStatic(it) }
     val filledHashes = remember(currentHashes) {
         currentHashes.filter { it.isNotBlank() }
     }
@@ -2826,20 +2808,13 @@ fun HashesDialog(
                 }
                 result.fold(
                     onSuccess = { newHashes ->
-                        val slots = mutableListOf(h1, h2, h3, h4, h5, h6)
                         newHashes.forEach { hash ->
                             val idx = slots.indexOfFirst { it.isBlank() }
                             if (idx >= 0) slots[idx] = hash
                         }
-                        h1 = slots[0]
-                        h2 = slots[1]
-                        h3 = slots[2]
-                        h4 = slots[3]
-                        h5 = slots[4]
-                        h6 = slots[5]
                         Toast.makeText(
                             context,
-                            "Создано хешей: ${newHashes.size}",
+                            "Создано звонков: ${newHashes.size}. Нажмите «Сохранить»",
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -3060,7 +3035,11 @@ fun HashesDialog(
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (isGenerating) "Создаём звонок VK…" else "Сгенерировать хеш VK",
+                                when {
+                                    isGenerating -> "Создаём звонки VK…"
+                                    filledHashes.size >= SettingsStore.MAX_VK_HASHES -> "Все ${SettingsStore.MAX_VK_HASHES} ссылок заполнены"
+                                    else -> "Создать звонки VK: +${SettingsStore.MAX_VK_HASHES - filledHashes.size}"
+                                },
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -3098,23 +3077,17 @@ fun HashesDialog(
                         )
                     }
 
-                    listOf(
-                        Triple("1", h1) { v: String -> h1 = v },
-                        Triple("2", h2) { v: String -> h2 = v },
-                        Triple("3", h3) { v: String -> h3 = v },
-                        Triple("4", h4) { v: String -> h4 = v },
-                        Triple("5", h5) { v: String -> h5 = v },
-                        Triple("6", h6) { v: String -> h6 = v }
-                    ).take(SettingsStore.MAX_VK_HASHES).forEachIndexed { idx, (label, value, onChange) ->
+                    slots.indices.forEach { idx ->
+                        val value = slots[idx]
                         HashSlotCard(
                             slot = idx + 1,
-                            label = label,
+                            label = "${idx + 1}",
                             required = idx == 0,
                             value = value,
                             result = checkResults[idx + 1],
                             enabled = !isChecking && !isGenerating,
                             onValueChange = { raw ->
-                                onChange(stripVkUrlStatic(raw.filter { c -> c != ' ' && c != '\n' }))
+                                slots[idx] = stripVkUrlStatic(raw.filter { c -> c != ' ' && c != '\n' })
                             },
                             onCopy = {
                                 val cleaned = stripVkUrlStatic(value)
@@ -3167,11 +3140,11 @@ fun HashesDialog(
                     Button(
                         onClick = {
                             cancelHashCheck(updateUi = false)
-                            onSave(h1, h2, h3, h4, h5, h6)
+                            onSave(slots.toList())
                         },
                         modifier = Modifier.weight(1f).height(44.dp),
                         shape = RoundedCornerShape(12.dp),
-                        enabled = h1.isNotBlank() && h1.length >= 16 && !isChecking,
+                        enabled = filledHashes.any { it.length >= 16 } && !isChecking,
                         colors = ButtonDefaults.buttonColors(contentColor = MaterialTheme.colorScheme.onPrimary),
                         contentPadding = PaddingValues(horizontal = 10.dp)
                     ) {

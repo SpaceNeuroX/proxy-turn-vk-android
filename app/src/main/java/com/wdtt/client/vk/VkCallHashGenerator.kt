@@ -30,7 +30,8 @@ object VkCallHashGenerator {
         val hashes = mutableListOf<String>()
         val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
         repeat(total) { index ->
-            if (index > 0) delay(2_000)
+            // VK режет частое создание звонков (примерно 4 подряд) — пауза и повторы.
+            if (index > 0) delay(3_000)
             // Ошибка VK API/сети не должна ронять приложение: возвращаем её как
             // результат, а уже созданные хеши не теряем.
             val joinLink = try {
@@ -63,7 +64,7 @@ object VkCallHashGenerator {
      * error» — это не поломка, а лимит: подождать и повторить.
      */
     private suspend fun startCallWithRetry(token: String): String? {
-        val pausesMs = longArrayOf(4_000, 8_000)
+        val pausesMs = longArrayOf(5_000, 10_000, 20_000)
         var attempt = 0
         while (true) {
             try {
