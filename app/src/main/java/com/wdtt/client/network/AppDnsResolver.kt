@@ -74,6 +74,50 @@ object AppDnsResolver {
         return out
     }
 
+    /** UDP DNS для запросов приложения к VK, если системный DNS не ответил. */
+    private val appFallbackUdpServers = listOf("77.88.8.8", "77.88.8.1", "1.1.1.1", "8.8.8.8")
+    private val systemDnsPool = java.util.concurrent.Executors.newCachedThreadPool { r ->
+        Thread(r, "app-dns").apply { isDaemon = true }
+    }
+
+    /**
+     * DNS для HTTP-запросов к VK (вход в звонок, токен). Системный DNS при
+     * переподключении туннеля может зависнуть на полминуты («Unable to resolve
+     * host»), поэтому ждём его не дольше [systemTimeoutMs], а потом спрашиваем
+     * DNS-серверы напрямую по UDP, как это делает Go-клиент.
+     */
+    val okHttpDns: okhttp3.Dns = object : okhttp3.Dns {
+        override fun lookup(hostname: String): List<InetAddress> = lookupForApp(hostname)
+    }
+
+    fun lookupForApp(hostname: String, systemTimeoutMs: Long = 3_000): List<InetAddress> {
+        val system = runCatching {
+            systemDnsPool.submit<List<InetAddress>> { InetAddress.getAllByName(hostname).toList() }
+                .get(systemTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        system.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+        for (server in appFallbackUdpServers) {
+            val addrs = runCatching { queryUdpA(server, hostname, 2_000) }
+                .getOrDefault(emptySet())
+                .map { ipv4ToInet(it.network) }
+            if (addrs.isNotEmpty()) {
+                Log.i(TAG, "$hostname: системный DNS не ответил, адрес через $server")
+                return addrs
+            }
+        }
+        val cause = system.exceptionOrNull()
+        throw java.net.UnknownHostException("DNS не ответил для $hostname").apply { cause?.let { initCause(it) } }
+    }
+
+    internal fun ipv4ToInet(ip: Long): InetAddress = InetAddress.getByAddress(
+        byteArrayOf(
+            (ip shr 24 and 0xFF).toByte(),
+            (ip shr 16 and 0xFF).toByte(),
+            (ip shr 8 and 0xFF).toByte(),
+            (ip and 0xFF).toByte(),
+        )
+    )
+
     private fun lookupViaUdp(goDnsArg: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr> {
         val servers = SettingsStore.goDnsDisplayFromArg(goDnsArg).servers
             .ifEmpty { SettingsStore.goDnsDisplay("yandex").servers }

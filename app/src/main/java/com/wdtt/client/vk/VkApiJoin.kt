@@ -27,6 +27,7 @@ object VkApiJoin {
 
     private val client by lazy {
         OkHttpClient.Builder()
+            .dns(AppDnsResolver.okHttpDns)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .build()
