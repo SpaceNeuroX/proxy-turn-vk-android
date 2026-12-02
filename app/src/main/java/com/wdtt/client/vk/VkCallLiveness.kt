@@ -46,6 +46,7 @@ object VkCallLiveness {
 
     private val client by lazy {
         OkHttpClient.Builder()
+            .dns(AppDnsResolver.okHttpDns)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .build()

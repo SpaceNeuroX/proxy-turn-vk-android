@@ -24,4 +24,11 @@ class VkApiJoinTest {
         assertFalse(out.contains("uumk4Qa9"))
         assertEquals("""100 PARAM : Invalid parameter session_data value : [{"auth_token":"<…>"}]""", out)
     }
+
+    @Test
+    fun ipv4FromResolverBecomesInetAddress() {
+        val addr = AppDnsResolver.ipv4ToInet(0x4D58_0808L) // 77.88.8.8
+        assertEquals("77.88.8.8", addr.hostAddress)
+        assertEquals("255.0.0.1", AppDnsResolver.ipv4ToInet(0xFF00_0001L).hostAddress)
+    }
 }
