@@ -69,6 +69,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.async
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -288,6 +291,8 @@ object VkAuthWebViewManager {
     private const val AUTH_TIMEOUT_MS = 5 * 60_000L
     /** Тихий вход: ждём TURN; при неудаче открываем видимый WebView. */
     private const val SILENT_AUTH_TIMEOUT_MS = 22_000L
+    /** Сколько звонков входят через API одновременно. */
+    private const val API_JOIN_PARALLEL = 4
     private const val NOTIFICATION_ID = 9002
     private const val CHANNEL_ID = "vk_auth_channel"
 
@@ -356,6 +361,7 @@ object VkAuthWebViewManager {
         context: Context,
         hash: String,
         allowInteractive: Boolean = true,
+        tryApi: Boolean = true,
     ): Result<VkTurnCreds> {
         val cleanHash = stripVkUrlStatic(hash.trim())
         if (cleanHash.length < 8) {
@@ -363,6 +369,15 @@ object VkAuthWebViewManager {
         }
 
         if (hasVkSessionCookie()) {
+            // Быстрый путь: вход через API за ~1 с вместо страницы звонка в WebView.
+            if (tryApi) {
+                val api = VkApiJoin.join(context, cleanHash)
+                if (api.isSuccess) {
+                    logAuth("TURN получены через API")
+                    return api
+                }
+                logAuth("Вход через API не удался (${api.exceptionOrNull()?.message?.take(60)}) — через WebView", verbose = true)
+            }
             // Сначала спрашиваем API VK: на завершённый звонок тихий вход
             // ждал бы таймаут 22 с, а запрос отвечает за доли секунды.
             val live = VkCallLiveness.check(context, cleanHash)
@@ -733,9 +748,25 @@ object VkAuthWebViewManager {
         val clean = hashes.map { stripVkUrlStatic(it.trim()) }.filter { it.length >= 8 }.distinct()
         val out = linkedMapOf<String, VkTurnCreds>()
         var firstError: Throwable? = null
+        // 1. Все ссылки сразу через API (по 4 параллельно): секунды вместо минуты.
+        if (hasVkSessionCookie() && clean.isNotEmpty()) {
+            val started = System.currentTimeMillis()
+            val gate = kotlinx.coroutines.sync.Semaphore(API_JOIN_PARALLEL)
+            val viaApi = kotlinx.coroutines.coroutineScope {
+                clean.map { hash ->
+                    async { gate.withPermit { hash to VkApiJoin.join(context, hash).getOrNull() } }
+                }.awaitAll()
+            }
+            viaApi.forEach { (hash, creds) -> if (creds != null) out[hash] = creds }
+            if (out.isNotEmpty()) {
+                logAuth("Через API: ${out.size} из ${clean.size} за ${System.currentTimeMillis() - started} мс")
+            }
+        }
+        // 2. Остальные — прежним путём: проверка звонка и вход через WebView.
         for (hash in clean) {
+            if (hash in out) continue
             // Без сессии нужен вход — окно разрешено; с сессией сбой — это звонок.
-            val result = authenticate(context, hash, allowInteractive = !hasVkSessionCookie())
+            val result = authenticate(context, hash, allowInteractive = !hasVkSessionCookie(), tryApi = false)
             val creds = result.getOrNull()
             if (creds != null) {
                 out[hash] = creds

@@ -1166,6 +1166,9 @@ object TunnelManager {
                         // "FAILED") ложно триггерил connectionErrorHint() с подсказкой
                         // "Сервер отклонил подключение", хотя сервер тут вообще не при чём.
                         isError && !lineTrim.contains("[RAW-DIAG") -> {
+                            // Полный текст ошибки — в logcat (попадает в «Экспорт логов»):
+                            // в UI ошибки воркеров группируются и сокращаются.
+                            android.util.Log.w("GoClient", lineTrim.replace(LONG_SECRET, "<…>").take(400))
                             val pipeParts = lineTrim.split(" | ", limit = 2)
                             val mainLine = pipeParts[0]
                             val goHint = pipeParts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
@@ -2282,6 +2285,9 @@ object TunnelManager {
     private fun wrapHandshakeWaitMessage(count: Int): String =
         "[WRAP] Handshake не подтвердился ($count). " +
             "Возможно: неверный пароль, сервер недоступен, UDP режет оператор или wdtt-server не запущен"
+
+    /** Длинные токены/креды в тексте ошибок Go не пишем в logcat. */
+    private val LONG_SECRET = Regex("""[A-Za-z0-9_$+/=-]{32,}""")
 
     private fun shortenWorkerError(line: String): String {
         val attempt = Regex("попытка\\s+(\\d+)", RegexOption.IGNORE_CASE)
