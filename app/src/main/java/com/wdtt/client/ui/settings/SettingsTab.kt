@@ -233,6 +233,13 @@ fun SettingsTabContent(
     var vkAccountAuth by rememberSaveable { mutableStateOf(false) }
     var vkAuthBusy by remember { mutableStateOf(false) }
     var vkLoggedIn by remember { mutableStateOf(false) }
+    // Режим включает и окно «VK отключил анонимный вход» (MainActivity, хеши).
+    LaunchedEffect(Unit) {
+        settingsStore.vkAuthMode.collect { mode ->
+            vkAccountAuth = !mode.equals("anonymous", ignoreCase = true)
+            vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
+        }
+    }
     var manualPortsEnabled by rememberSaveable { mutableStateOf(false) }
     var serverDtlsPortInput by rememberSaveable { mutableStateOf("56000") }
     var serverWgPortInput by rememberSaveable { mutableStateOf("56001") }
@@ -257,9 +264,13 @@ fun SettingsTabContent(
     }
     val filledHashCount = uniqueHashes.size
     val combinedHashes = uniqueHashes.joinToString(",")
+    val savedAccountPerHash by settingsStore.vkAccountWorkersPerHash.collectAsStateWithLifecycle(
+        initialValue = SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
+    )
+    var accountPerHashInput by remember { mutableStateOf(SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH) }
+    LaunchedEffect(savedAccountPerHash) { accountPerHashInput = savedAccountPerHash }
     val dynamicMaxWorkers = remember(filledHashCount, vkAccountAuth) {
-        if (vkAccountAuth) SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
-        else SettingsStore.maxAnonymousWorkers(filledHashCount.coerceAtLeast(1)).toFloat()
+        SettingsStore.maxWorkers(vkAccountAuth, filledHashCount.coerceAtLeast(1)).toFloat()
     }
 
     val vkAnonPath by settingsStore.vkAnonPath.collectAsStateWithLifecycle(initialValue = "vkcalls")
@@ -391,11 +402,7 @@ fun SettingsTabContent(
         }
         portInput = savedListenPort.toString()
         val hashesCount = combinedHashes.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
-        val maxW = if (vkAccountAuth) {
-            SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
-        } else {
-            SettingsStore.maxAnonymousWorkers(hashesCount).toFloat()
-        }
+        val maxW = SettingsStore.maxWorkers(vkAccountAuth, hashesCount).toFloat()
         workersInput = roundToGroup(savedWorkers.toFloat(), maxW, vkAccountAuth)
     }
 
@@ -453,8 +460,8 @@ fun SettingsTabContent(
             val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
             val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
             val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+            val maxW = SettingsStore.maxWorkers(vkAccountAuth, hashesCount)
+            val finalWorkers = workersInput.toInt().coerceIn(SettingsStore.minWorkers(vkAccountAuth), maxW)
             val host = PeerAddress.host(peerInput.trim())
             settingsStore.save(
                 host, hashes, "",
@@ -471,8 +478,8 @@ fun SettingsTabContent(
             val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
             val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
             val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+            val maxW = SettingsStore.maxWorkers(vkAccountAuth, hashesCount)
+            val finalWorkers = workersInput.toInt().coerceIn(SettingsStore.minWorkers(vkAccountAuth), maxW)
             val host = PeerAddress.host(peerInput.trim())
             settingsStore.save(
                 host, combinedHashes, "",
@@ -496,8 +503,8 @@ fun SettingsTabContent(
         val effectiveCaptchaSolveMethod = if (!autoCaptchaEnabled && effectiveCaptchaMode == "wv" && isManualMode) "manual" else "auto"
         val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
         val hashesCount = hashesList.size.coerceAtLeast(1)
-        val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-        val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+        val maxW = SettingsStore.maxWorkers(vkAccountAuth, hashesCount)
+        val finalWorkers = workersInput.toInt().coerceIn(SettingsStore.minWorkers(vkAccountAuth), maxW)
         val host = PeerAddress.host(peerInput.trim())
         val peerForTunnel = PeerAddress.ensurePort(host, effectiveServerDtlsPort)
         saveJob?.cancel()
@@ -660,23 +667,12 @@ fun SettingsTabContent(
             }
         }
         HashesDialog(
-            hash1 = activeParts.getOrElse(0) { "" },
-            hash2 = activeParts.getOrElse(1) { "" },
-            hash3 = activeParts.getOrElse(2) { "" },
-            hash4 = activeParts.getOrElse(3) { "" },
-            hash5 = activeParts.getOrElse(4) { "" },
-            hash6 = activeParts.getOrElse(5) { "" },
+            initialHashes = activeParts,
             captchaMode = captchaModeForCheck,
             vkAnonPath = vkAnonPath,
             goDnsArg = goDnsArgForCheck,
-            onSave = { h1, h2, h3, h4, h5, h6 ->
-                val cleaned1 = stripVkUrlStatic(h1)
-                val cleaned2 = stripVkUrlStatic(h2)
-                val cleaned3 = stripVkUrlStatic(h3)
-                val cleaned4 = stripVkUrlStatic(h4)
-                val cleaned5 = stripVkUrlStatic(h5)
-                val cleaned6 = stripVkUrlStatic(h6)
-                val combined = normalizeHashes(cleaned1, cleaned2, cleaned3, cleaned4, cleaned5, cleaned6)
+            onSave = { slotValues ->
+                val combined = normalizeHashes(*slotValues.toTypedArray())
                 
                 scope.launch {
                     val currentProfileIdStr = settingsStore.currentProfileId.first()
@@ -688,7 +684,7 @@ fun SettingsTabContent(
                     
                     // Coerce workers count to new max immediately!
                     val newHashCount = combined.split(",").filter { it.isNotBlank() && it.length >= 16 }.size.coerceAtLeast(1)
-                    val newMax = SettingsStore.maxAnonymousWorkers(newHashCount)
+                    val newMax = SettingsStore.maxWorkers(vkAccountAuth, newHashCount)
                     if (workersInput > newMax) {
                         workersInput = newMax.toFloat()
                     }
@@ -2273,51 +2269,101 @@ fun SettingsTabContent(
             verticalArrangement = Arrangement.spacedBy(0.dp)
         ) {
                 // — Мощность —
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Мощность",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
+                if (vkAccountAuth) {
+                    // Аккаунт VK: у каждой ссылки своя квота VK (10 соединений),
+                    // поэтому выбираем потоки на ссылку, а не всего.
+                    val perHash = accountPerHashInput
+                    val linkCount = filledHashCount.coerceIn(1, SettingsStore.MAX_VK_HASHES)
+                    val totalWorkers = SettingsStore.accountWorkers(linkCount, perHash)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Потоков на ссылку",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "$perHash",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clearAndSetSemantics { }
+                        )
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+
+                    CompactSteppedSlider(
+                        value = perHash.toFloat(),
+                        onValueChange = { raw ->
+                            val value = raw.roundToInt()
+                                .coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH)
+                            if (value != accountPerHashInput) {
+                                accountPerHashInput = value
+                                scope.launch { settingsStore.saveVkAccountWorkersPerHash(value) }
+                            }
+                        },
+                        valueRange = 1f..SettingsStore.VK_ACCOUNT_MAX_WORKERS_PER_HASH.toFloat(),
+                        stepSize = 1f,
+                        enabled = !tunnelRunning,
+                        modifier = Modifier.fillMaxWidth()
                     )
+
+                    // Одна строка: итог и рекомендация; без запаса — тем же местом, другим цветом.
+                    val overDefault = perHash > SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
                     Text(
-                        text = "${currentWorkers.toInt()}",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.clearAndSetSemantics { }
-                    )
-                }
-
-                Spacer(Modifier.height(4.dp))
-
-                val maxWorkers = dynamicMaxWorkers
-                val minWorkers = if (vkAccountAuth) 1f else WORKERS_PER_GROUP.toFloat()
-                val workerStep = if (vkAccountAuth) 1f else WORKERS_PER_GROUP.toFloat()
-                val currentWorkersVal = if (vkAccountAuth) {
-                    currentWorkers.coerceIn(1f, maxWorkers).roundToInt().toFloat()
-                } else {
-                    roundToGroup(currentWorkers.coerceIn(minWorkers, maxWorkers), maxWorkers)
-                }
-
-                CompactSteppedSlider(
-                    value = currentWorkersVal,
-                    onValueChange = { raw ->
-                        workersInput = if (vkAccountAuth) {
-                            raw.coerceIn(1f, maxWorkers).roundToInt().toFloat()
+                        text = if (overDefault) {
+                            "Всего $totalWorkers · без запаса, рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH}"
                         } else {
-                            roundToGroup(raw, maxWorkers)
-                        }
-                        scheduleSave()
-                    },
-                    valueRange = minWorkers..maxWorkers,
-                    stepSize = workerStep,
-                    enabled = !tunnelRunning,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                            "Всего $totalWorkers · рекомендуем ${SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (overDefault) MaterialTheme.colorScheme.tertiary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Мощность",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${currentWorkers.toInt()}",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clearAndSetSemantics { }
+                        )
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+
+                    val maxWorkers = dynamicMaxWorkers
+                    val minWorkers = WORKERS_PER_GROUP.toFloat()
+                    val workerStep = WORKERS_PER_GROUP.toFloat()
+                    val currentWorkersVal = roundToGroup(currentWorkers.coerceIn(minWorkers, maxWorkers), maxWorkers)
+
+                    CompactSteppedSlider(
+                        value = currentWorkersVal,
+                        onValueChange = { raw ->
+                            workersInput = roundToGroup(raw, maxWorkers)
+                            scheduleSave()
+                        },
+                        valueRange = minWorkers..maxWorkers,
+                        stepSize = workerStep,
+                        enabled = !tunnelRunning,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
                 // — Разделитель —
                 HorizontalDivider(
@@ -2337,7 +2383,8 @@ fun SettingsTabContent(
                             fontWeight = FontWeight.Medium
                         )
                         Text(
-                            "Если анонимный режим не работает — включите и войдите в свой аккаунт VK. Подключение стабильнее.",
+                            "Если анонимный вход не работает. Лучше отдельный аккаунт, не основной: " +
+                                "за ограничения VK, например заморозку, мы не отвечаем.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2697,35 +2744,29 @@ private fun roundToGroup(value: Float, maxW: Float = 96f, accountMode: Boolean =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HashesDialog(
-    hash1: String,
-    hash2: String,
-    hash3: String,
-    hash4: String,
-    hash5: String = "",
-    hash6: String = "",
+    initialHashes: List<String>,
     captchaMode: String = "auto",
     vkAnonPath: String = "vkcalls",
     goDnsArg: String = "yandex",
-    onSave: (String, String, String, String, String, String) -> Unit,
+    onSave: (List<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var h1 by remember { mutableStateOf(hash1) }
-    var h2 by remember { mutableStateOf(hash2) }
-    var h3 by remember { mutableStateOf(hash3) }
-    var h4 by remember { mutableStateOf(hash4) }
-    var h5 by remember { mutableStateOf(hash5) }
-    var h6 by remember { mutableStateOf(hash6) }
+    // Слоты по числу ссылок, которые поддерживает приложение (SettingsStore.MAX_VK_HASHES).
+    val slots = remember {
+        mutableStateListOf<String>().apply {
+            addAll(List(SettingsStore.MAX_VK_HASHES) { initialHashes.getOrElse(it) { "" } })
+        }
+    }
     var isChecking by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
     var checkJob by remember { mutableStateOf<Job?>(null) }
     var checkResults by remember { mutableStateOf<Map<Int, com.wdtt.client.HashCheckResult>>(emptyMap()) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var vkLoginBusy by remember { mutableStateOf(false) }
 
-    val currentHashes = remember(h1, h2, h3, h4, h5, h6) {
-        listOf(h1, h2, h3, h4, h5, h6).map { stripVkUrlStatic(it) }
-    }
+    val currentHashes = slots.map { stripVkUrlStatic(it) }
     val filledHashes = remember(currentHashes) {
         currentHashes.filter { it.isNotBlank() }
     }
@@ -2767,20 +2808,13 @@ fun HashesDialog(
                 }
                 result.fold(
                     onSuccess = { newHashes ->
-                        val slots = mutableListOf(h1, h2, h3, h4, h5, h6)
                         newHashes.forEach { hash ->
                             val idx = slots.indexOfFirst { it.isBlank() }
                             if (idx >= 0) slots[idx] = hash
                         }
-                        h1 = slots[0]
-                        h2 = slots[1]
-                        h3 = slots[2]
-                        h4 = slots[3]
-                        h5 = slots[4]
-                        h6 = slots[5]
                         Toast.makeText(
                             context,
-                            "Создано хешей: ${newHashes.size}",
+                            "Создано звонков: ${newHashes.size}. Нажмите «Сохранить»",
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -3001,35 +3035,59 @@ fun HashesDialog(
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (isGenerating) "Создаём звонок VK…" else "Сгенерировать хеш VK",
+                                when {
+                                    isGenerating -> "Создаём звонки VK…"
+                                    filledHashes.size >= SettingsStore.MAX_VK_HASHES -> "Все ${SettingsStore.MAX_VK_HASHES} ссылок заполнены"
+                                    else -> "Создать звонки VK: +${SettingsStore.MAX_VK_HASHES - filledHashes.size}"
+                                },
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
                     } else {
+                        // VK пускает в звонки только с аккаунтом: без входа ни
+                        // проверка, ни генерация хешей не работают.
+                        Button(
+                            onClick = {
+                                if (vkLoginBusy) return@Button
+                                vkLoginBusy = true
+                                TunnelManager.scope.launch {
+                                    val result = com.wdtt.client.VkAccountSetup.enableAndLogin(context)
+                                    withContext(Dispatchers.Main) {
+                                        vkLoginBusy = false
+                                        vkLoggedIn.value = VkAuthWebViewManager.hasVkSessionCookie()
+                                        result.onSuccess {
+                                            checkResults = checkResults.filterValues { it.status != "auth" }
+                                            Toast.makeText(context, "Вход в VK выполнен", Toast.LENGTH_SHORT).show()
+                                        }.onFailure {
+                                            Toast.makeText(context, "VK: ${it.message ?: "вход не выполнен"}", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !vkLoginBusy && !isChecking && !tunnelBusy,
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text(if (vkLoginBusy) "Ожидание входа VK…" else "Войти в VK", fontWeight = FontWeight.SemiBold)
+                        }
                         Text(
-                            "Для автогенерации хешей включите «Вход через аккаунт VK» на вкладке «Туннель» и войдите в VK",
+                            "VK пускает в звонки только с аккаунтом. После входа заработают проверка и генерация хешей.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
-                    listOf(
-                        Triple("1", h1) { v: String -> h1 = v },
-                        Triple("2", h2) { v: String -> h2 = v },
-                        Triple("3", h3) { v: String -> h3 = v },
-                        Triple("4", h4) { v: String -> h4 = v },
-                        Triple("5", h5) { v: String -> h5 = v },
-                        Triple("6", h6) { v: String -> h6 = v }
-                    ).take(SettingsStore.MAX_VK_HASHES).forEachIndexed { idx, (label, value, onChange) ->
+                    slots.indices.forEach { idx ->
+                        val value = slots[idx]
                         HashSlotCard(
                             slot = idx + 1,
-                            label = label,
+                            label = "${idx + 1}",
                             required = idx == 0,
                             value = value,
                             result = checkResults[idx + 1],
                             enabled = !isChecking && !isGenerating,
                             onValueChange = { raw ->
-                                onChange(stripVkUrlStatic(raw.filter { c -> c != ' ' && c != '\n' }))
+                                slots[idx] = stripVkUrlStatic(raw.filter { c -> c != ' ' && c != '\n' })
                             },
                             onCopy = {
                                 val cleaned = stripVkUrlStatic(value)
@@ -3082,11 +3140,11 @@ fun HashesDialog(
                     Button(
                         onClick = {
                             cancelHashCheck(updateUi = false)
-                            onSave(h1, h2, h3, h4, h5, h6)
+                            onSave(slots.toList())
                         },
                         modifier = Modifier.weight(1f).height(44.dp),
                         shape = RoundedCornerShape(12.dp),
-                        enabled = h1.isNotBlank() && h1.length >= 16 && !isChecking,
+                        enabled = filledHashes.any { it.length >= 16 } && !isChecking,
                         colors = ButtonDefaults.buttonColors(contentColor = MaterialTheme.colorScheme.onPrimary),
                         contentPadding = PaddingValues(horizontal = 10.dp)
                     ) {
@@ -3116,6 +3174,7 @@ private fun HashSlotCard(
         result == null -> null
         else -> when (result.status) {
             "ok" -> "живой"
+            "auth" -> "нужен вход VK"
             "dead" -> "закрыт"
             "captcha" -> "капча"
             "limited" -> "лимит"
@@ -3129,7 +3188,7 @@ private fun HashSlotCard(
     val statusColor = when {
         isShort -> MaterialTheme.colorScheme.error
         result?.status == "ok" -> MaterialTheme.colorScheme.primary
-        result?.status in setOf("checking", "pending", "solving_captcha", "captcha", "limited") ->
+        result?.status in setOf("checking", "pending", "solving_captcha", "captcha", "limited", "auth") ->
             MaterialTheme.colorScheme.tertiary
         result != null -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant

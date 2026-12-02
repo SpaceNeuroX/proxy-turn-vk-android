@@ -30,6 +30,13 @@ object HashCheckHelper {
     ): Map<Int, HashCheckResult> = withContext(Dispatchers.IO) {
         if (hashes.isEmpty()) return@withContext emptyMap()
 
+        // VK отключил анонимный вход в звонки: анонимная проверка теперь
+        // отвечает «Call requires auth» даже на живую ссылку. Есть сессия VK —
+        // проверяем так же, как подключается туннель: тихим входом в звонок.
+        if (VkAuthWebViewManager.hasVkSessionCookie()) {
+            return@withContext checkHashesViaAccount(context, hashes, onUpdate)
+        }
+
         val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
         if (!java.io.File(binaryPath).exists()) {
             return@withContext hashes.associate { (slot, hash) ->
@@ -206,7 +213,42 @@ object HashCheckHelper {
         }
     }
 
+    private suspend fun checkHashesViaAccount(
+        context: Context,
+        hashes: List<Pair<Int, String>>,
+        onUpdate: (Int, HashCheckResult) -> Unit,
+    ): Map<Int, HashCheckResult> {
+        val out = linkedMapOf<Int, HashCheckResult>()
+        for ((slot, hash) in hashes) {
+            if (!currentCoroutineContext().isActive) break
+            onUpdate(slot, HashCheckResult(hash, "checking", "Входим в звонок через аккаунт VK"))
+            // allowInteractive = false: окно VK не открываем — сессия есть,
+            // значит, сбой говорит о самом звонке, а не о входе.
+            val result = VkAuthWebViewManager.authenticate(context, hash, allowInteractive = false)
+            val checked = result.fold(
+                onSuccess = { creds ->
+                    HashCheckResult(hash, "ok", "Звонок доступен через аккаунт VK, TURN: ${creds.urls.size}")
+                },
+                onFailure = { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    val reason = err.message?.substringAfter(": ", "")?.takeIf { it.isNotBlank() }
+                    HashCheckResult(
+                        hash,
+                        "dead",
+                        if (reason != null) "Звонок недоступен: $reason" else "Звонок закрыт или недоступен"
+                    )
+                }
+            )
+            out[slot] = checked
+            onUpdate(slot, checked)
+        }
+        return hashes.associate { (slot, hash) ->
+            slot to (out[slot] ?: HashCheckResult(hash, "cancelled", "Остановлено"))
+        }
+    }
+
     private fun defaultMessage(status: String): String = when (status) {
+        "auth" -> "VK отключил анонимный вход: нужен вход через аккаунт VK"
         "ok" -> "TURN доступен"
         "dead" -> "Звонок закрыт или хеш недействителен"
         "captcha" -> "Нужна капча VK"

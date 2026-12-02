@@ -254,6 +254,9 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
 	if err != nil {
+		if getVkAuthMode() != "account" && isVkAnonDisabledError(err) {
+			announceVkAnonDisabled()
+		}
 		return "", "", nil, err
 	}
 
@@ -321,6 +324,11 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 			if callErr, ok := asCallUnavailableError(err); ok {
 				log.Printf("[STREAM %d] [VK Auth] VK Calls path returned non-retryable call error: %v", streamID, callErr)
 				return "", "", nil, callErr
+			}
+			if isVkAnonDisabledError(err) {
+				// Legacy ответит тем же 9005 — не тратим лишний запрос.
+				log.Printf("[STREAM %d] [VK Auth] VK Calls: анонимный вход отключён (%s)", streamID, describeVKCallsFailure(err))
+				return "", "", nil, err
 			}
 			log.Printf("[STREAM %d] [VK Auth] VK Calls path failed (%s), falling back to legacy", streamID, describeVKCallsFailure(err))
 		}

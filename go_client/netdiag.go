@@ -748,6 +748,12 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	rep.step("turn", diagRun, "Получаем relay…")
 	creds, err := cfg.Creds(ctx, false)
 	if err != nil {
+		if isVkAnonDisabledError(err) {
+			rep.step("turn", diagFail, "VK: анонимный вход в звонки отключён")
+			return diagVerdict{Code: "vk_anon_disabled", Sev: "error", Title: "VK отключил анонимный вход",
+				Text:  "Ссылка рабочая, но VK больше не пускает в звонки без аккаунта. Включите «Вход через аккаунт VK» в настройках туннеля и войдите в VK.",
+				Facts: withFact(facts, "error", shortErr(err))}
+		}
 		if callErr, ok := asCallUnavailableError(err); ok {
 			rep.step("turn", diagFail, fmt.Sprintf("VK: ссылка на звонок недействительна (код %d)", callErr.Code))
 			return diagVerdict{Code: "vk_call_invalid", Sev: "error", Title: "Ссылка на звонок VK не работает",

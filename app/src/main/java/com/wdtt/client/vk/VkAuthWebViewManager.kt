@@ -69,6 +69,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.async
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -288,6 +291,8 @@ object VkAuthWebViewManager {
     private const val AUTH_TIMEOUT_MS = 5 * 60_000L
     /** Тихий вход: ждём TURN; при неудаче открываем видимый WebView. */
     private const val SILENT_AUTH_TIMEOUT_MS = 22_000L
+    /** Сколько звонков входят через API одновременно. */
+    private const val API_JOIN_PARALLEL = 4
     private const val NOTIFICATION_ID = 9002
     private const val CHANNEL_ID = "vk_auth_channel"
 
@@ -346,16 +351,53 @@ object VkAuthWebViewManager {
      * Сначала тихий режим (только логи), видимый WebView — если тихий не сработал
      * или нет сессии VK.
      */
-    suspend fun authenticate(context: Context, hash: String): Result<VkTurnCreds> {
+    /**
+     * [allowInteractive] = false: при наличии сессии VK не открывать окно входа,
+     * если тихий вход не удался. Сессия есть — значит, дело не во входе, а в
+     * самом звонке (например, «Организатор завершил звонок»), и окно с ним
+     * только заставит пользователя ждать до таймаута.
+     */
+    suspend fun authenticate(
+        context: Context,
+        hash: String,
+        allowInteractive: Boolean = true,
+        tryApi: Boolean = true,
+    ): Result<VkTurnCreds> {
         val cleanHash = stripVkUrlStatic(hash.trim())
         if (cleanHash.length < 8) {
             return Result.failure(IllegalArgumentException("Некорректный VK-хеш"))
         }
 
         if (hasVkSessionCookie()) {
+            // Быстрый путь: вход через API за ~1 с вместо страницы звонка в WebView.
+            if (tryApi) {
+                val api = VkApiJoin.join(context, cleanHash)
+                if (api.isSuccess) {
+                    logAuth("TURN получены через API")
+                    return api
+                }
+                logAuth("Вход через API не удался (${api.exceptionOrNull()?.message?.take(60)}) — через WebView", verbose = true)
+            }
+            // Сначала спрашиваем API VK: на завершённый звонок тихий вход
+            // ждал бы таймаут 22 с, а запрос отвечает за доли секунды.
+            val live = VkCallLiveness.check(context, cleanHash)
+            if (live is VkCallLiveness.State.Ended) {
+                logAuth("Звонок ${cleanHash.take(8)}… завершён — пропускаю", isError = true)
+                return Result.failure(Exception("Звонок ${cleanHash.take(8)}… завершён: ${live.reason}"))
+            }
             logAuth("Тихий вход в звонок…")
-            val silent = authMutex.withLock {
+            var silent = authMutex.withLock {
                 silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+            }
+            if (silent.isFailure && live is VkCallLiveness.State.Alive &&
+                silent.exceptionOrNull() !is CancellationException
+            ) {
+                // VK подтвердил, что звонок жив, — значит, сбой у WebView (чаще
+                // первый вход после запуска). Один повтор, а не потеря ссылки.
+                logAuth("Звонок ${cleanHash.take(8)}… жив, повторяю вход")
+                silent = authMutex.withLock {
+                    silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+                }
             }
             if (silent.isSuccess) {
                 return silent
@@ -363,6 +405,10 @@ object VkAuthWebViewManager {
             val err = silent.exceptionOrNull()
             if (err is CancellationException) throw err
             val reason = err?.message?.take(80) ?: "timeout"
+            if (!allowInteractive) {
+                logAuth("Звонок ${cleanHash.take(8)}… недоступен ($reason)", isError = true)
+                return Result.failure(Exception("Звонок ${cleanHash.take(8)}… недоступен: $reason"))
+            }
             logAuth("Тихий вход не удался ($reason) — WebView", verbose = true)
             logAuth("Открываем WebView…")
         } else {
@@ -693,16 +739,59 @@ object VkAuthWebViewManager {
         }
     }
 
+    /**
+     * Креды для всех ссылок. Недоступный звонок (завершён организатором и т.п.)
+     * пропускаем, а не роняем всё подключение: туннель поднимется на живых
+     * ссылках. Ошибка — только если не удалось ни одной.
+     */
     suspend fun authenticateAll(context: Context, hashes: List<String>): Map<String, VkTurnCreds> {
+        val clean = hashes.map { stripVkUrlStatic(it.trim()) }.filter { it.length >= 8 }.distinct()
         val out = linkedMapOf<String, VkTurnCreds>()
-        for (hash in hashes.distinct()) {
-            val clean = stripVkUrlStatic(hash.trim())
-            if (clean.length < 8) continue
-            val result = authenticate(context, clean)
-            if (result.isFailure) {
-                throw result.exceptionOrNull() ?: Exception("VK auth failed for $clean")
+        var firstError: Throwable? = null
+        // 1. Все ссылки сразу через API (по 4 параллельно): секунды вместо минуты.
+        if (hasVkSessionCookie() && clean.isNotEmpty()) {
+            val started = System.currentTimeMillis()
+            val gate = kotlinx.coroutines.sync.Semaphore(API_JOIN_PARALLEL)
+            val viaApi = kotlinx.coroutines.coroutineScope {
+                clean.map { hash ->
+                    async { gate.withPermit { hash to VkApiJoin.join(context, hash).getOrNull() } }
+                }.awaitAll()
             }
-            out[clean] = result.getOrThrow()
+            viaApi.forEach { (hash, creds) -> if (creds != null) out[hash] = creds }
+            if (out.isNotEmpty()) {
+                logAuth("Через API: ${out.size} из ${clean.size} за ${System.currentTimeMillis() - started} мс")
+            }
+        }
+        // 2. Остальные — прежним путём: проверка звонка и вход через WebView.
+        for (hash in clean) {
+            if (hash in out) continue
+            // Без сессии нужен вход — окно разрешено; с сессией сбой — это звонок.
+            val result = authenticate(context, hash, allowInteractive = !hasVkSessionCookie(), tryApi = false)
+            val creds = result.getOrNull()
+            if (creds != null) {
+                out[hash] = creds
+            } else {
+                val err = result.exceptionOrNull()
+                if (err is CancellationException) throw err
+                if (firstError == null) firstError = err
+            }
+        }
+        if (out.isEmpty() && clean.isNotEmpty() && clean.all { VkCallLiveness.isConfirmedEnded(it) }) {
+            // VK прямо ответил, что звонков нет — окно входа тут не поможет.
+            throw Exception("Все звонки VK завершены: замените ссылки на новые")
+        }
+        if (out.isEmpty() && clean.isNotEmpty() && firstError != null && hasVkSessionCookie()) {
+            // Не вышло ни с одной ссылкой при живой сессии: возможно, VK просит
+            // капчу или перевход — один раз открываем окно на первой ссылке.
+            logAuth("Ни один звонок не открылся тихо — открываем WebView")
+            runJoinCall(context, clean.first()).getOrNull()?.let { out[clean.first()] = it }
+        }
+        if (out.isEmpty()) {
+            throw (firstError as? Exception) ?: Exception("VK auth failed")
+        }
+        val skipped = clean.size - out.size
+        if (skipped > 0) {
+            logAuth("Недоступных звонков: $skipped из ${clean.size}, подключаюсь на остальных", isError = true)
         }
         return out
     }

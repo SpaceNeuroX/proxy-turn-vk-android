@@ -104,6 +104,13 @@ object TunnelManager {
      * вызывает clearLogs() и сообщение исчезает мгновенно вместе со всем логом.
      */
     val lastFatalError = MutableStateFlow<String?>(null)
+    /**
+     * VK ответил «anonymous calls are disabled» (Go: VK_ANON_DISABLED|).
+     * MainActivity показывает окно с кнопкой «Войти в VK».
+     */
+    val vkAnonDisabledPrompt = MutableStateFlow(false)
+    /** Звонки, про которые VK ответил «Call not found»: MainActivity предлагает заменить. */
+    val endedVkHashes = MutableStateFlow<List<String>>(emptyList())
     val config = MutableStateFlow<String?>(null)
     val stats = MutableStateFlow("Ожидание данных...")
     val activeWorkers = MutableStateFlow(0)
@@ -153,6 +160,8 @@ object TunnelManager {
     private const val PIPELINE_RAW_STEP_TIMEOUT_MS = 25_000L
     /** Вход в несколько звонков через аккаунт VK может занять дольше. */
     private const val PIPELINE_VK_STEP_TIMEOUT_MS = 30_000L
+    const val VK_ANON_DISABLED_MESSAGE =
+        "VK отключил анонимный вход в звонки. Включите «Вход через аккаунт VK» и войдите в VK."
     /** Инкремент → MainActivity / SettingsTab открывают диалог ⚙️ настроек. */
     val openAppSettingsRequest = MutableStateFlow(0L)
 
@@ -417,12 +426,16 @@ object TunnelManager {
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
                 val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
-                val maxWorkers = if (accountMode) {
-                    SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                val accountPerHash = if (accountMode) {
+                    SettingsStore(appContext).vkAccountWorkersPerHash.first()
                 } else {
-                    SettingsStore.maxAnonymousWorkers(hashCount)
+                    0
                 }
-                val totalWorkers = params.workersPerHash.coerceIn(1, maxWorkers)
+                val totalWorkers = if (accountMode) {
+                    SettingsStore.accountWorkers(hashCount, accountPerHash)
+                } else {
+                    params.workersPerHash.coerceIn(1, SettingsStore.maxAnonymousWorkers(hashCount))
+                }
                 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
                 updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
@@ -464,6 +477,11 @@ object TunnelManager {
 
                 cmd.add("-vk-auth")
                 cmd.add(if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) "anonymous" else "account")
+                if (accountMode) {
+                    cmd.add("-account-per-hash")
+                    cmd.add(accountPerHash.toString())
+                    updateLog("vk_account_workers", "[КЛИЕНТ] Аккаунт VK: $accountPerHash потоков на ссылку × $hashCount", 1, false)
+                }
 
                 if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
                     cmd.add("-vk-anon-path")
@@ -636,7 +654,29 @@ object TunnelManager {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
                         setConnectionPipelineCurrent(ConnectionStep.VK)
-                        val credsByHash = VkAuthWebViewManager.authenticateAll(appContext, hashList)
+                        endedVkHashes.value = emptyList()
+                        val credsByHash = try {
+                            VkAuthWebViewManager.authenticateAll(appContext, hashList)
+                        } finally {
+                            endedVkHashes.value = hashList.filter { VkCallLiveness.isConfirmedEnded(it) }
+                        }
+                        // Недоступные звонки пропущены — Go-клиент получает только
+                        // живые ссылки, и потоки считаются по ним.
+                        val liveHashes = hashList.filter { stripVkUrlStatic(it.trim()) in credsByHash }
+                        if (liveHashes.isNotEmpty() && liveHashes.size < hashList.size) {
+                            val vkIdx = cmd.indexOf("-vk")
+                            if (vkIdx >= 0) cmd[vkIdx + 1] = liveHashes.joinToString(",")
+                            val nIdx = cmd.indexOf("-n")
+                            if (nIdx >= 0) {
+                                cmd[nIdx + 1] = SettingsStore.accountWorkers(liveHashes.size, accountPerHash).toString()
+                            }
+                            updateLog(
+                                "vk_auth_skipped",
+                                "[VK Auth] Звонков недоступно: ${hashList.size - liveHashes.size} из ${hashList.size} — подключаюсь на ${liveHashes.size}",
+                                5,
+                                true
+                            )
+                        }
                         val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, credsByHash)
                         cmd.add("-vk-creds-file")
                         cmd.add(credsFile.absolutePath)
@@ -885,6 +925,15 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    // 0b. VK отключил анонимный вход: без аккаунта не подключиться,
+                    // ретраи бесполезны — останавливаемся и предлагаем войти в VK.
+                    if (lineTrim.startsWith("VK_ANON_DISABLED|")) {
+                        lastFatalError.value = VK_ANON_DISABLED_MESSAGE
+                        vkAnonDisabledPrompt.value = true
+                        handleCriticalError(VK_ANON_DISABLED_MESSAGE)
+                        return@forEachLine
+                    }
+
                     // 0c. VK_AUTH_REQUIRED — обновление TURN через аккаунт VK
                     if (lineTrim.startsWith("VK_AUTH_REQUIRED|")) {
                         val hash = lineTrim.substringAfter("VK_AUTH_REQUIRED|").trim()
@@ -1117,6 +1166,9 @@ object TunnelManager {
                         // "FAILED") ложно триггерил connectionErrorHint() с подсказкой
                         // "Сервер отклонил подключение", хотя сервер тут вообще не при чём.
                         isError && !lineTrim.contains("[RAW-DIAG") -> {
+                            // Полный текст ошибки — в logcat (попадает в «Экспорт логов»):
+                            // в UI ошибки воркеров группируются и сокращаются.
+                            android.util.Log.w("GoClient", lineTrim.replace(LONG_SECRET, "<…>").take(400))
                             val pipeParts = lineTrim.split(" | ", limit = 2)
                             val mainLine = pipeParts[0]
                             val goHint = pipeParts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
@@ -1938,7 +1990,13 @@ object TunnelManager {
         }
         updateLog("vk_auth_refresh", "[VK Auth] Обновление TURN для ${hash.take(8)}…", 5, false)
         try {
-            val result = VkAuthWebViewManager.authenticate(ctx, hash)
+            // Посреди сессии окно входа открываем только без сессии VK: с ней
+            // сбой — это сам звонок, и остальные ссылки продолжают работать.
+            val result = VkAuthWebViewManager.authenticate(
+                ctx,
+                hash,
+                allowInteractive = !VkAuthWebViewManager.hasVkSessionCookie()
+            )
             val creds = result.getOrElse {
                 writeTurnCredsError()
                 updateLog("vk_auth_refresh_fail", "[VK Auth] Ошибка: ${it.message}", 99, true)
@@ -2227,6 +2285,9 @@ object TunnelManager {
     private fun wrapHandshakeWaitMessage(count: Int): String =
         "[WRAP] Handshake не подтвердился ($count). " +
             "Возможно: неверный пароль, сервер недоступен, UDP режет оператор или wdtt-server не запущен"
+
+    /** Длинные токены/креды в тексте ошибок Go не пишем в logcat. */
+    private val LONG_SECRET = Regex("""[A-Za-z0-9_$+/=-]{32,}""")
 
     private fun shortenWorkerError(line: String): String {
         val attempt = Regex("попытка\\s+(\\d+)", RegexOption.IGNORE_CASE)
