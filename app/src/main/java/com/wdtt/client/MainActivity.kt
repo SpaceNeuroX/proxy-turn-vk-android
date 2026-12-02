@@ -65,6 +65,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import com.wdtt.client.ui.AppUpdateDialog
 import com.wdtt.client.ui.SupportNoticeDialog
+import com.wdtt.client.ui.VkAnonDisabledDialog
+import com.wdtt.client.ui.EndedCallsDialog
 import com.wdtt.client.ui.ProfilesTab
 import com.wdtt.client.ui.LogsTab
 import com.wdtt.client.ui.SettingsTab
@@ -691,6 +693,84 @@ fun MainScreen(
         SupportNoticeDialog(
             versionName = BuildConfig.VERSION_NAME,
             onDismiss = { dismissSupportNotice() },
+        )
+    }
+
+    val endedVkHashes by TunnelManager.endedVkHashes.collectAsStateWithLifecycle()
+    val tunnelConnecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
+    var replacingCalls by remember { mutableStateOf(false) }
+    if (endedVkHashes.isNotEmpty() && (tunnelRunning || !tunnelConnecting)) {
+        EndedCallsDialog(
+            endedCount = endedVkHashes.size,
+            tunnelUp = tunnelRunning,
+            busy = replacingCalls,
+            onDismiss = { TunnelManager.endedVkHashes.value = emptyList() },
+            onReplace = {
+                replacingCalls = true
+                val dead = endedVkHashes
+                val reconnect = !tunnelRunning
+                TunnelManager.scope.launch {
+                    val result = VkCallHashGenerator.generateHashes(context, dead.size)
+                    result.getOrNull()?.let { fresh ->
+                        android.util.Log.i("VkLiveness", "замена: создано ${fresh.size} из ${dead.size}")
+                        settingsStore.replaceVkHashes(dead, fresh)
+                        VkCallLiveness.forget(dead)
+                    }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        replacingCalls = false
+                        TunnelManager.endedVkHashes.value = emptyList()
+                        result.onSuccess { fresh ->
+                            val done = "Заменено звонков: ${fresh.size} из ${dead.size}"
+                            if (reconnect) {
+                                Toast.makeText(context, "$done, подключаюсь", Toast.LENGTH_SHORT).show()
+                                val activity = MainActivity.currentActivity
+                                if (activity != null) {
+                                    activity.prepareVpnThen { TunnelControl.startFromSavedSettings(context) }
+                                } else {
+                                    TunnelControl.startFromSavedSettings(context)
+                                }
+                            } else {
+                                Toast.makeText(context, "$done. Заработают со следующего подключения", Toast.LENGTH_LONG).show()
+                            }
+                        }.onFailure {
+                            android.util.Log.w("VkLiveness", "замена звонков не удалась: ${it.message}")
+                            Toast.makeText(context, it.message ?: "Не удалось создать звонки VK", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    val vkAnonDisabledPrompt by TunnelManager.vkAnonDisabledPrompt.collectAsStateWithLifecycle()
+    var vkLoginBusy by remember { mutableStateOf(false) }
+    if (vkAnonDisabledPrompt) {
+        VkAnonDisabledDialog(
+            busy = vkLoginBusy,
+            onDismiss = { TunnelManager.vkAnonDisabledPrompt.value = false },
+            onLogin = {
+                vkLoginBusy = true
+                // Не rememberCoroutineScope: вход идёт в отдельной Activity.
+                TunnelManager.scope.launch {
+                    val result = VkAccountSetup.enableAndLogin(context)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        vkLoginBusy = false
+                        result.onSuccess {
+                            TunnelManager.vkAnonDisabledPrompt.value = false
+                            TunnelManager.lastFatalError.value = null
+                            Toast.makeText(context, "Вход в VK выполнен, подключаюсь", Toast.LENGTH_SHORT).show()
+                            val activity = MainActivity.currentActivity
+                            if (activity != null) {
+                                activity.prepareVpnThen { TunnelControl.startFromSavedSettings(context) }
+                            } else {
+                                TunnelControl.startFromSavedSettings(context)
+                            }
+                        }.onFailure {
+                            Toast.makeText(context, "VK: ${it.message ?: "вход не выполнен"}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            },
         )
     }
 }

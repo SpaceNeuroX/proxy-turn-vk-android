@@ -346,16 +346,43 @@ object VkAuthWebViewManager {
      * Сначала тихий режим (только логи), видимый WebView — если тихий не сработал
      * или нет сессии VK.
      */
-    suspend fun authenticate(context: Context, hash: String): Result<VkTurnCreds> {
+    /**
+     * [allowInteractive] = false: при наличии сессии VK не открывать окно входа,
+     * если тихий вход не удался. Сессия есть — значит, дело не во входе, а в
+     * самом звонке (например, «Организатор завершил звонок»), и окно с ним
+     * только заставит пользователя ждать до таймаута.
+     */
+    suspend fun authenticate(
+        context: Context,
+        hash: String,
+        allowInteractive: Boolean = true,
+    ): Result<VkTurnCreds> {
         val cleanHash = stripVkUrlStatic(hash.trim())
         if (cleanHash.length < 8) {
             return Result.failure(IllegalArgumentException("Некорректный VK-хеш"))
         }
 
         if (hasVkSessionCookie()) {
+            // Сначала спрашиваем API VK: на завершённый звонок тихий вход
+            // ждал бы таймаут 22 с, а запрос отвечает за доли секунды.
+            val live = VkCallLiveness.check(context, cleanHash)
+            if (live is VkCallLiveness.State.Ended) {
+                logAuth("Звонок ${cleanHash.take(8)}… завершён — пропускаю", isError = true)
+                return Result.failure(Exception("Звонок ${cleanHash.take(8)}… завершён: ${live.reason}"))
+            }
             logAuth("Тихий вход в звонок…")
-            val silent = authMutex.withLock {
+            var silent = authMutex.withLock {
                 silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+            }
+            if (silent.isFailure && live is VkCallLiveness.State.Alive &&
+                silent.exceptionOrNull() !is CancellationException
+            ) {
+                // VK подтвердил, что звонок жив, — значит, сбой у WebView (чаще
+                // первый вход после запуска). Один повтор, а не потеря ссылки.
+                logAuth("Звонок ${cleanHash.take(8)}… жив, повторяю вход")
+                silent = authMutex.withLock {
+                    silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+                }
             }
             if (silent.isSuccess) {
                 return silent
@@ -363,6 +390,10 @@ object VkAuthWebViewManager {
             val err = silent.exceptionOrNull()
             if (err is CancellationException) throw err
             val reason = err?.message?.take(80) ?: "timeout"
+            if (!allowInteractive) {
+                logAuth("Звонок ${cleanHash.take(8)}… недоступен ($reason)", isError = true)
+                return Result.failure(Exception("Звонок ${cleanHash.take(8)}… недоступен: $reason"))
+            }
             logAuth("Тихий вход не удался ($reason) — WebView", verbose = true)
             logAuth("Открываем WebView…")
         } else {
@@ -693,16 +724,43 @@ object VkAuthWebViewManager {
         }
     }
 
+    /**
+     * Креды для всех ссылок. Недоступный звонок (завершён организатором и т.п.)
+     * пропускаем, а не роняем всё подключение: туннель поднимется на живых
+     * ссылках. Ошибка — только если не удалось ни одной.
+     */
     suspend fun authenticateAll(context: Context, hashes: List<String>): Map<String, VkTurnCreds> {
+        val clean = hashes.map { stripVkUrlStatic(it.trim()) }.filter { it.length >= 8 }.distinct()
         val out = linkedMapOf<String, VkTurnCreds>()
-        for (hash in hashes.distinct()) {
-            val clean = stripVkUrlStatic(hash.trim())
-            if (clean.length < 8) continue
-            val result = authenticate(context, clean)
-            if (result.isFailure) {
-                throw result.exceptionOrNull() ?: Exception("VK auth failed for $clean")
+        var firstError: Throwable? = null
+        for (hash in clean) {
+            // Без сессии нужен вход — окно разрешено; с сессией сбой — это звонок.
+            val result = authenticate(context, hash, allowInteractive = !hasVkSessionCookie())
+            val creds = result.getOrNull()
+            if (creds != null) {
+                out[hash] = creds
+            } else {
+                val err = result.exceptionOrNull()
+                if (err is CancellationException) throw err
+                if (firstError == null) firstError = err
             }
-            out[clean] = result.getOrThrow()
+        }
+        if (out.isEmpty() && clean.isNotEmpty() && clean.all { VkCallLiveness.isConfirmedEnded(it) }) {
+            // VK прямо ответил, что звонков нет — окно входа тут не поможет.
+            throw Exception("Все звонки VK завершены: замените ссылки на новые")
+        }
+        if (out.isEmpty() && clean.isNotEmpty() && firstError != null && hasVkSessionCookie()) {
+            // Не вышло ни с одной ссылкой при живой сессии: возможно, VK просит
+            // капчу или перевход — один раз открываем окно на первой ссылке.
+            logAuth("Ни один звонок не открылся тихо — открываем WebView")
+            runJoinCall(context, clean.first()).getOrNull()?.let { out[clean.first()] = it }
+        }
+        if (out.isEmpty()) {
+            throw (firstError as? Exception) ?: Exception("VK auth failed")
+        }
+        val skipped = clean.size - out.size
+        if (skipped > 0) {
+            logAuth("Недоступных звонков: $skipped из ${clean.size}, подключаюсь на остальных", isError = true)
         }
         return out
     }

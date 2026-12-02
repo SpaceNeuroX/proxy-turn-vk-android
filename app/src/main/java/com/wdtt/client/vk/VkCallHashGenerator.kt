@@ -31,8 +31,20 @@ object VkCallHashGenerator {
         val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
         repeat(total) { index ->
             if (index > 0) delay(2_000)
-            val joinLink = startCall(token)
-                ?: return@withContext Result.failure(
+            // Ошибка VK API/сети не должна ронять приложение: возвращаем её как
+            // результат, а уже созданные хеши не теряем.
+            val joinLink = try {
+                startCallWithRetry(token)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (hashes.isNotEmpty()) return@withContext Result.success(hashes)
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                return@withContext Result.failure(
+                    IllegalStateException("VK не создал звонок: $reason")
+                )
+            }
+                ?: return@withContext if (hashes.isNotEmpty()) Result.success(hashes) else Result.failure(
                     IllegalStateException("Не удалось создать звонок VK (${index + 1}/$total)")
                 )
             val hash = stripVkUrlStatic(joinLink)
@@ -46,7 +58,29 @@ object VkCallHashGenerator {
         Result.success(hashes)
     }
 
+    /**
+     * VK режет частое создание звонков ответом error_code=10 «Internal server
+     * error» — это не поломка, а лимит: подождать и повторить.
+     */
+    private suspend fun startCallWithRetry(token: String): String? {
+        val pausesMs = longArrayOf(4_000, 8_000)
+        var attempt = 0
+        while (true) {
+            try {
+                return startCall(token)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val retryable = e.message?.contains("Internal server error", ignoreCase = true) == true
+                if (!retryable || attempt >= pausesMs.size) throw e
+                delay(pausesMs[attempt++])
+            }
+        }
+    }
+
     private suspend fun obtainAccessToken(context: Context): String? {
+        // Веб-токен по кукам — без окна; OAuth-пути ниже — запасные.
+        VkCallLiveness.token(context)?.let { return it }
         obtainAccessTokenViaHttp(context)?.let { return it }
         return VkAuthWebViewManager.obtainAccessToken(context).getOrNull()
     }
@@ -155,6 +189,7 @@ object VkCallHashGenerator {
         val json = JSONObject(body)
         if (json.has("error")) {
             val err = json.getJSONObject("error")
+            android.util.Log.w("VkLiveness", "calls.start error_code=${err.optInt("error_code")} ${err.optString("error_msg")}")
             throw IllegalStateException(err.optString("error_msg", "VK API error"))
         }
         return json.optJSONObject("response")?.optString("join_link")?.takeIf { it.isNotBlank() }
