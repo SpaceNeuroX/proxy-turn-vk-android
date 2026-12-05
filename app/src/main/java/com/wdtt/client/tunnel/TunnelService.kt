@@ -241,7 +241,7 @@ class TunnelService : Service() {
                     diagKey = store.diagKey.first(),
                     diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                 )
-                if (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty()) {
+                if (params.peer.isNotEmpty() && (params.vkHashes.isNotEmpty() || store.vkTeamsCreds.first())) {
                     launch(Dispatchers.Main) {
                         startTunnel(params)
                     }

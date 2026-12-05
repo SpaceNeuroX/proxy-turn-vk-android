@@ -31,18 +31,21 @@ object PingHelper {
             }
             android.util.Log.d("PingHelper", "Binary exists: ${binaryFile.canExecute()}")
 
+            val store = SettingsStore(context)
+            val teams = store.vkTeamsCreds.first()
+
             // We use the first hash if there are multiple
             android.util.Log.d("PingHelper", "Raw vkHashes: '${profile.vkHashes}' (len=${profile.vkHashes.length})")
             val parts = profile.vkHashes.split(Regex("[,\\s\\n]+"))
             android.util.Log.d("PingHelper", "Split parts: $parts")
-            val firstHash = parts.firstOrNull { it.isNotBlank() } ?: ""
+            val firstHash = if (teams) SettingsStore.TEAMS_LINK_PLACEHOLDER
+                else parts.firstOrNull { it.isNotBlank() } ?: ""
             if (firstHash.isBlank()) {
                 android.util.Log.e("PingHelper", "No valid hash found in vkHashes='${profile.vkHashes}'")
                 return@withContext -1L
             }
             android.util.Log.d("PingHelper", "Hash: ${firstHash.take(8)}... Peer: ${profile.peer}")
 
-            val store = SettingsStore(context)
             val manualPorts = store.manualPortsEnabled.first()
             val defaultPort = if (manualPorts) store.serverDtlsPort.first() else 56000
             val peerWithPort = PeerAddress.ensurePort(profile.peer, defaultPort)
@@ -56,6 +59,9 @@ object PingHelper {
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
+            if (teams) {
+                cmd += listOf("-vk-auth", "teams", "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath)
+            }
             NetworkDns.current(context).takeIf { it.isNotEmpty() }?.let {
                 cmd += listOf("-dns-fallback", it.joinToString(","))
             }
