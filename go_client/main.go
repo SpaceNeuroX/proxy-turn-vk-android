@@ -179,12 +179,13 @@ func main() {
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous)")
+	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous/teams — VK Teams без ссылки на звонок)")
 	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
 	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
 	dnsFallback := flag.String("dns-fallback", "", "DNS текущей сети (оператора/роутера) через запятую — запасной для -go-dns, основной для -go-dns operator")
 	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
+	teamsCache := flag.String("teams-cache", "", "файл кэша кредов VK Teams (только -vk-auth teams)")
 	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
 	connMode := flag.String("mode", "vpn", "режим клиента (vpn|socks|rawtun)")
 	socksAddr := flag.String("socks", "127.0.0.1:1080", "локальный SOCKS5 (только -mode socks)")
@@ -224,6 +225,12 @@ func main() {
 	}
 
 	hashes := ParseHashes(*vkHash)
+	if activeVkAuthMode == vkAuthModeTeams {
+		setTeamsCacheFile(*teamsCache)
+		// Звонок клиент создаёт сам, переданные ссылки не используются.
+		*vkHash = teamsLinkPlaceholder
+		hashes = []string{teamsLinkPlaceholder}
+	}
 	if *checkHashes {
 		if len(hashes) == 0 {
 			log.Fatal("[CHECK] Нужен -vk со списком хешей")

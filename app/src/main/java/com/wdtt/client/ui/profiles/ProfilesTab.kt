@@ -140,6 +140,8 @@ fun ProfilesTab(
     val snackbarHostState = remember { SnackbarHostState() }
     var groupToExport by remember { mutableStateOf<ProfileGroup?>(null) }
     val globalHashes by settingsStore.globalVkHashes.collectAsStateWithLifecycle(initialValue = "")
+    // VK Teams (основной способ) работает без ссылок: хеши профилю не нужны.
+    val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
 
     LaunchedEffect(requestCreateProfile) {
         if (requestCreateProfile) {
@@ -489,7 +491,7 @@ fun ProfilesTab(
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput
         
-        if (name.isBlank() || peer.isBlank() || (!useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
+        if (name.isBlank() || peer.isBlank() || (!vkTeamsCreds && !useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
             editorVisible = true // Revert if validation fails
             return
         }
@@ -560,7 +562,7 @@ fun ProfilesTab(
                     }
 
                     if (!useGlobalHashesInput) {
-                        OutlinedTextField(value = hashesInput, onValueChange = { hashesInput = it }, label = { Text("VK-хеши") }, minLines = 2)
+                        OutlinedTextField(value = hashesInput, onValueChange = { hashesInput = it }, label = { Text(if (vkTeamsCreds) "VK-хеши (не обязательны)" else "VK-хеши") }, minLines = 2)
                     } else {
                         OutlinedTextField(
                             value = globalHashes.ifEmpty { "Не заданы (настройте на главной)" },
@@ -795,7 +797,7 @@ fun ProfilesTab(
                         }
                     }
 
-                    if (profile.vkHashes.isBlank()) {
+                    if (!vkTeamsCreds && profile.vkHashes.isBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
@@ -1426,7 +1428,8 @@ fun ProfilesTab(
                 androidx.compose.runtime.key(profile.id) {
                     val isActive = profile.id == currentProfileId
                     val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
-                    val hasIssue = effectiveHashes.isBlank() || profile.password.isBlank()
+                    val missingHashes = !vkTeamsCreds && effectiveHashes.isBlank()
+                    val hasIssue = missingHashes || profile.password.isBlank()
 
                     val dismissState = rememberDismissState(
                         confirmStateChange = { value ->
@@ -1773,7 +1776,7 @@ fun ProfilesTab(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 val warnings = mutableListOf<String>()
-                                if (effectiveHashes.isBlank()) warnings.add("хеш не указан")
+                                if (missingHashes) warnings.add("хеш не указан")
                                 if (profile.password.isBlank()) warnings.add("пароль не указан")
                                 Surface(
                                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),

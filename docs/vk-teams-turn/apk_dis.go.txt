@@ -1,0 +1,113 @@
+// Static reader: lists calls and string references of Go functions in an arm64 ELF.
+package main
+
+import (
+	"debug/elf"
+	"debug/gosym"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+
+	"dis/arm64asm"
+)
+
+var f *elf.File
+
+func read(addr uint64, n int) []byte {
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_LOAD && addr >= p.Vaddr && addr+uint64(n) <= p.Vaddr+p.Filesz {
+			b := make([]byte, n)
+			p.ReadAt(b, int64(addr-p.Vaddr))
+			return b
+		}
+	}
+	return nil
+}
+
+func main() {
+	var err error
+	f, err = elf.Open(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	text := f.Section(".text")
+	pcln, _ := f.Section(".gopclntab").Data()
+	tab, err := gosym.NewTable(nil, gosym.NewLineTable(pcln, text.Addr))
+	if err != nil {
+		panic(err)
+	}
+	re := regexp.MustCompile(os.Args[2])
+	for _, fn := range tab.Funcs {
+		if !re.MatchString(fn.Name) {
+			continue
+		}
+		fmt.Printf("\n===== %s (0x%x, %d bytes)\n", fn.Name, fn.Entry, fn.End-fn.Entry)
+		code := read(fn.Entry, int(fn.End-fn.Entry))
+		page := map[string]uint64{}
+				for off := 0; off+4 <= len(code); off += 4 {
+			pc := fn.Entry + uint64(off)
+			w := binary.LittleEndian.Uint32(code[off:])
+			in, err := arm64asm.Decode(code[off:])
+			if err != nil {
+				continue
+			}
+			s := arm64asm.GoSyntax(in, pc, nil, nil)
+			if w&0x9f000000 == 0x90000000 { // ADRP
+				v := int64(((w>>5)&0x7ffff)<<2 | (w>>29)&3)
+				v = v << 43 >> 43
+				page[fmt.Sprint(w&31)] = uint64(int64(pc&^0xfff) + v<<12)
+				continue
+			}
+			if in.Op == arm64asm.BL {
+				if rel, ok := in.Args[0].(arm64asm.PCRel); ok {
+					if t := tab.PCToFunc(uint64(int64(pc) + int64(rel))); t != nil && !strings.HasPrefix(t.Name, "runtime.gcWrite") && !strings.HasPrefix(t.Name, "runtime.morestack") {
+						fmt.Printf("%x   call %s\n", pc, t.Name)
+					}
+				}
+				continue
+			}
+			if w&0xffc00000 == 0x91000000 {
+				if base, ok := page[fmt.Sprint((w>>5)&31)]; ok {
+					a := base + uint64((w>>10)&0xfff)
+					fmt.Printf("%x   ADDR R%d %s\n", pc, w&31, describe(a))
+					continue
+				}
+			}
+			if pc >= 0xdc05b0 {
+				fmt.Printf("%x   %s\n", pc, s)
+			}
+		}
+	}
+}
+
+func printable(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// describe shows the data at addr: a string header, or the raw bytes.
+func describe(addr uint64) string {
+	h := read(addr, 16)
+	if h == nil {
+		return ""
+	}
+	p, n := binary.LittleEndian.Uint64(h), binary.LittleEndian.Uint64(h[8:])
+	if n > 0 && n < 200 {
+		if b := read(p, int(n)); b != nil && printable(b) {
+			return fmt.Sprintf("@%x -> string header %q", addr, b)
+		}
+	}
+	r := read(addr, 40)
+	for i, c := range r {
+		if c < 0x20 || c > 0x7e {
+			r[i] = '.'
+		}
+	}
+	return fmt.Sprintf("@%x bytes %q words %x %x", addr, r, binary.LittleEndian.Uint64(h), binary.LittleEndian.Uint64(h[8:]))
+}

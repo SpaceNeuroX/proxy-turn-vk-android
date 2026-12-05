@@ -162,6 +162,10 @@ func (c *StreamCredentialsCache) invalidate(streamID int) {
 	c.creds = TurnCredentials{}
 	c.mutex.Unlock()
 
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
+
 	c.errorCount.Store(0)
 	c.lastErrorTime.Store(0)
 
@@ -229,9 +233,17 @@ func vkDelayRandom(minMs, maxMs int) {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	cache := getStreamCache(streamID)
-	cacheID := getCacheID(streamID)
+	source := fetchCachedVKCredentials
+	if getVkAuthMode() == vkAuthModeTeams {
+		source = fetchTeamsCredentials
+	}
+	return getStreamCache(streamID).getOrRefresh(ctx, link, streamID, source)
+}
 
+type credentialSource func(context.Context, string, int) (TurnCredentials, error)
+
+func (cache *StreamCredentialsCache) getOrRefresh(ctx context.Context, link string, streamID int, fetch credentialSource) (string, string, []string, error) {
+	cacheID := getCacheID(streamID)
 	cache.mutex.RLock()
 	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
 		expires := time.Until(cache.creds.ExpiresAt)
@@ -252,22 +264,36 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	fresh, err := fetch(ctx, link, streamID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !time.Now().Before(fresh.ExpiresAt) || len(fresh.ServerAddrs) == 0 || fresh.Username == "" || fresh.Password == "" {
+		return "", "", nil, fmt.Errorf("TURN source returned expired or incomplete credentials")
+	}
+	fresh.Link = link
+	cache.creds = fresh
+	return fresh.Username, fresh.Password, cloneStringSlice(fresh.ServerAddrs), nil
+}
+
+func fetchCachedVKCredentials(ctx context.Context, link string, streamID int) (TurnCredentials, error) {
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
 	if err != nil {
 		if getVkAuthMode() != "account" && isVkAnonDisabledError(err) {
 			announceVkAnonDisabled()
 		}
-		return "", "", nil, err
+		return TurnCredentials{}, err
 	}
 
-	cache.creds = TurnCredentials{
+	return TurnCredentials{
 		Username:    user,
 		Password:    pass,
 		ServerAddrs: addrs,
 		ExpiresAt:   time.Now().Add(credentialLifetime - cacheSafetyMargin),
-		Link:        link,
-	}
-	return user, pass, cloneStringSlice(addrs), nil
+	}, nil
 }
 
 // ─── Serialized (throttled) fetcher ───
