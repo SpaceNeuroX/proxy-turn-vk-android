@@ -364,9 +364,11 @@ fun SettingsTabContent(
             .filter { it.isNotBlank() && it.length >= 16 }
             .distinct()
         val initialHashesCount = initialHashesList.size.coerceAtLeast(1)
+        val accountAtStart = !teamsAtStart && !vkAuthMode.equals("anonymous", ignoreCase = true)
         workersInput = roundToGroup(
             workers.toFloat(),
-            SettingsStore.maxAnonymousWorkers(initialHashesCount).toFloat()
+            SettingsStore.maxWorkers(accountAtStart, initialHashesCount, teamsAtStart).toFloat(),
+            accountAtStart
         )
         portInput = port.toString()
         manualPortsEnabled = manualPorts
