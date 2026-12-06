@@ -48,6 +48,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -107,6 +109,7 @@ fun SettingsTab(
     onPaletteChange: (String) -> Unit,
     onConnectRequested: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
+    onAppSettingsVisibleChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -128,6 +131,7 @@ fun SettingsTab(
             onPaletteChange = onPaletteChange,
             onConnectRequested = onConnectRequested,
             onOpenProfiles = onOpenProfiles,
+            onAppSettingsVisibleChange = onAppSettingsVisibleChange,
         )
     }
 }
@@ -146,6 +150,7 @@ fun SettingsTabContent(
     onPaletteChange: (String) -> Unit,
     onConnectRequested: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
+    onAppSettingsVisibleChange: (Boolean) -> Unit = {},
 ) {
     val savedConnectionPassword by settingsStore.connectionPassword.collectAsStateWithLifecycle(initialValue = "")
     val savedManualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
@@ -249,6 +254,8 @@ fun SettingsTabContent(
     var serverDtlsPortInput by rememberSaveable { mutableStateOf("56000") }
     var serverWgPortInput by rememberSaveable { mutableStateOf("56001") }
     var showAppSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(showAppSettingsDialog) { onAppSettingsVisibleChange(showAppSettingsDialog) }
+    DisposableEffect(Unit) { onDispose { onAppSettingsVisibleChange(false) } }
     val diagState by TunnelManager.diagnostics.collectAsStateWithLifecycle()
     val diagActiveWorkers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
     var showDiagSheet by rememberSaveable { mutableStateOf(false) }
@@ -708,19 +715,28 @@ fun SettingsTabContent(
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 dismissOnBackPress = true,
-                dismissOnClickOutside = true
+                dismissOnClickOutside = false
             )
         ) {
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                dialogWindow?.let { window ->
+                    window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                    window.setLayout(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+            }
             Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .navigationBarsPadding(),
-                shape = RoundedCornerShape(28.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp
+                modifier = Modifier.fillMaxSize(),
+                color = MaterialTheme.colorScheme.surface
             ) {
-                Column(modifier = Modifier.padding(20.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 8.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -735,7 +751,7 @@ fun SettingsTabContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 480.dp)
+                            .weight(1f)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
@@ -1273,7 +1289,7 @@ fun SettingsTabContent(
                         Text(
                             "Оба варианта — полноценный VPN (весь трафик через туннель), отличается только " +
                                 "транспортный протокол. WireGuard — основной, проверенный. Raw — без " +
-                                "WireGuard вообще, эксперимент, нужен сервер с -listen-raw. SOCKS5 — без " +
+                                "WireGuard вообще, эксперимент. SOCKS5 — без " +
                                 "VPN-разрешения, прокси вручную.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1544,44 +1560,6 @@ fun SettingsTabContent(
                                 .padding(vertical = 8.dp),
                             shape = RoundedCornerShape(14.dp),
                         )
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "Маскировка трафика",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            "RTP-пакеты под аудио (OPUS) или видео (H.264) звонок VK.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf("audio" to "Аудио", "video" to "Видео").forEach { (mode, label) ->
-                                FilterChip(
-                                    selected = obfsMode == mode,
-                                    onClick = {
-                                        if (!tunnelRunning) {
-                                            scope.launch { settingsStore.saveObfsMode(mode) }
-                                        }
-                                    },
-                                    label = { Text(label) },
-                                    enabled = !tunnelRunning,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                        if (tunnelRunning) {
-                            Text(
-                                "Смена режима — после отключения туннеля",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -1870,14 +1848,6 @@ fun SettingsTabContent(
 
                         Spacer(Modifier.height(12.dp))
                     }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    Button(
-                        onClick = { showAppSettingsDialog = false },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Готово")
                     }
                 }
             }
@@ -2382,6 +2352,48 @@ fun SettingsTabContent(
                 }
 
                 // — Разделитель —
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                )
+
+                // — Маскировка трафика —
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Маскировка",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Микс").forEach { (mode, label) ->
+                        ProtocolChip(
+                            label,
+                            obfsMode == mode,
+                            enabled = !tunnelRunning,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            scope.launch { settingsStore.saveObfsMode(mode) }
+                        }
+                    }
+                }
+                Text(
+                    when (obfsMode) {
+                        "video" -> "Трафик выглядит как видеозвонок VK (H.264)."
+                        "unified" -> "Как настоящий звонок: мелкие пакеты идут голосом, крупные — видео."
+                        else -> "Трафик выглядит как голосовой звонок VK (OPUS)."
+                    } + if (tunnelRunning) " Сменить можно после отключения." else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                )
+
                 HorizontalDivider(
                     modifier = Modifier.padding(vertical = 4.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)

@@ -439,6 +439,8 @@ fun MainScreen(
         }
     }
 
+    var appSettingsOpen by remember { mutableStateOf(false) }
+
     Box(modifier = Modifier.fillMaxSize()) {
         AppBackdrop(modifier = Modifier.matchParentSize())
 
@@ -510,6 +512,7 @@ fun MainScreen(
                             onPaletteChange = onPaletteChange,
                             onConnectRequested = { pendingSwitchToLogs = true },
                             onOpenProfiles = { selectedTab = 2 },
+                            onAppSettingsVisibleChange = { appSettingsOpen = it },
                         )
                         1 -> ServersTab()
                         2 -> ProfilesTab(
@@ -546,6 +549,13 @@ fun MainScreen(
             }
         }
 
+        if (appSettingsOpen) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(MaterialTheme.colorScheme.surface)
+            )
+        }
     }
 
     if (!hasSeenWelcomeDialog) {
