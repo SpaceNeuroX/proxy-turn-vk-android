@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	neturl "net/url"
 	"strconv"
+	"strings"
 )
 
 // Ссылки qwdtt:// и .conf для клиентов.
@@ -82,4 +84,20 @@ func buildQwdttConf(name, srvIP, hashes, password string) []byte {
 		DirectPort:     serverDiag.Port("direct"),
 	}, "", "  ")
 	return data
+}
+
+const vkHashPrompt = "🔑 Укажите VK хеш (или несколько через запятую). Если хеш не нужен, отправьте «-»."
+
+func legacyWdttLink(srvIP, ports, password, hash string) string {
+	if hash == "" {
+		return ""
+	}
+	if ports == "" {
+		ports = "56000,56001,9000"
+	}
+	pts := strings.Split(ports, ",")
+	if len(pts) < 3 {
+		return ""
+	}
+	return fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], password, hash)
 }

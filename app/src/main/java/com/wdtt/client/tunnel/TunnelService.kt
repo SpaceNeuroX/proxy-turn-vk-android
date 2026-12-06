@@ -496,7 +496,7 @@ class TunnelService : Service() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
-            TunnelManager.addNetworkLog("[СЕТЬ] Сеть появилась. Ждём подтверждения и стабилизации.")
+            TunnelManager.addNetworkLog("[СЕТЬ] Сеть появилась, жду пока она устоится")
             delay(5_000)
             val validationDeadline = System.currentTimeMillis() + 25_000L
             while (!hasValidatedUnderlyingNetwork() && System.currentTimeMillis() < validationDeadline) {
@@ -514,7 +514,7 @@ class TunnelService : Service() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
-            TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Ждём стабилизации и переподключаемся.")
+            TunnelManager.addNetworkLog("[СЕТЬ] Сеть сменилась, переподключусь когда она устоится")
             delay(4_000)
             if (!TunnelManager.running.value || isTunnelPaused ||
                 System.currentTimeMillis() < wakeGraceUntilMs || !hasValidatedUnderlyingNetwork()) return@launch
@@ -526,7 +526,7 @@ class TunnelService : Service() {
         if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return
         lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
         updateNotification("Переподключение...")
-        TunnelManager.addNetworkLog("[СЕТЬ] Пересоздаём VPN и транспорт для новой сети.")
+        TunnelManager.addNetworkLog("[СЕТЬ] Перезапускаю VPN и транспорт под новую сеть")
         TunnelManager.reconnectAll(reason, force = true)
     }
 
@@ -551,7 +551,7 @@ class TunnelService : Service() {
                         wakeRecoveryJob?.cancel()
                         wakeRecoveryJob = null
                         wakeGraceUntilMs = 0L
-                        TunnelManager.addNetworkLog("[СОН] Экран выключен. Не перезапускаем VPN из-за фоновых событий сети.")
+                        TunnelManager.addNetworkLog("[СОН] Экран выключен, фоновые смены сети VPN не перезапускают")
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         deviceWasInteractive = true
@@ -584,19 +584,19 @@ class TunnelService : Service() {
         wakeRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
             TunnelManager.addNetworkLog(
-                "[СОН] Устройство проснулось (экран был выключен ${screenOffDurationMs / 1000} с); потоки проверяют себя сами."
+                "[СОН] Экран включён после ${screenOffDurationMs / 1000} с, проверяю потоки"
             )
             delay(25_000)
             if (!deviceWasInteractive || !TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return@launch
             if (TunnelManager.hasRecentTransportActivity(45_000L)) {
-                TunnelManager.addNetworkLog("[СОН] Туннель работает после пробуждения.")
+                TunnelManager.addNetworkLog("[СОН] Туннель работает")
                 return@launch
             }
             val now = System.currentTimeMillis()
             if (now - lastNetworkRecoveryAttemptMs < 120_000L) return@launch
             lastNetworkRecoveryAttemptMs = now
             updateNotification("Восстановление после сна...")
-            TunnelManager.addNetworkLog("[СОН] Туннель не ожил после пробуждения. Перезапускаем транспорт.")
+            TunnelManager.addNetworkLog("[СОН] Туннель не отвечает после сна, перезапускаю транспорт")
             TunnelManager.restartTransport("пробуждение после сна", force = true)
         }
     }

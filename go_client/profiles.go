@@ -66,7 +66,7 @@ func rotateCaptchaProfile() (*SavedProfile, error) {
 	if err := os.WriteFile(captchaBrowserFpFile, []byte(fp), 0644); err != nil {
 		return nil, err
 	}
-	log.Printf("[КАПЧА] captcha profile rotated (fp=%s...)", fp[:8])
+	log.Printf("[КАПЧА] Новый профиль капчи (отпечаток %s…)", fp[:8])
 	return sp, nil
 }
 

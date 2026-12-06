@@ -52,6 +52,12 @@ object VkCallLiveness {
             .build()
     }
 
+    fun resetToken() {
+        cachedToken = null
+        cachedTokenAt = 0L
+        tokenFailedAt = 0L
+    }
+
     /** Токен VK API без окон; null — не вышло (тогда остаётся старый путь). */
     internal suspend fun token(context: Context): String? = withContext(Dispatchers.IO) { cachedOrFreshToken(context) }
 

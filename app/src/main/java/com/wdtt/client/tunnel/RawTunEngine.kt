@@ -78,7 +78,7 @@ object RawTunEngine {
                         activeDnsCsv = dnsCsv
                         activeMtu = mtu
                         diag("Builder.establish() returned pfd, fd=${it.fd}")
-                        TunnelManager.addNetworkLog("[RAW] TUN поднят (ip=$ip, mtu=$mtu), жду go_client…")
+                        TunnelManager.addNetworkLog("[RAW] TUN поднят: IP $ip, MTU $mtu")
                     }
                 }
 

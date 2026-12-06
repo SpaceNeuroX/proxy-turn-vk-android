@@ -26,20 +26,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.*
@@ -50,7 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -75,11 +66,7 @@ import com.wdtt.client.ui.ExceptionsTab
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.min
-import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
@@ -239,8 +226,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAndRequestBattery() {
+        val prompts = getSharedPreferences("prompts", MODE_PRIVATE)
+        if (prompts.getBoolean("battery_asked", false)) return
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            prompts.edit().putBoolean("battery_asked", true).apply()
             try {
                 val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:$packageName")
@@ -258,16 +248,15 @@ class MainActivity : ComponentActivity() {
 private data class NavItem(
     val id: Int,
     val label: String,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
+    val icon: ImageVector,
 )
 
 private val navItems = listOf(
-    NavItem(0, "Туннель", Icons.Filled.VpnKey, Icons.Outlined.VpnKey),
-    NavItem(1, "Серверы", Icons.Filled.Cloud, Icons.Outlined.Cloud),
-    NavItem(2, "Профили", Icons.Filled.FolderOpen, Icons.Outlined.Folder),
-    NavItem(3, "Обход", Icons.Filled.FilterList, Icons.Outlined.FilterList),
-    NavItem(4, "Логи", Icons.Filled.Terminal, Icons.Outlined.Terminal),
+    NavItem(0, "Туннель", Icons.Outlined.VpnKey),
+    NavItem(1, "Серверы", Icons.Outlined.Cloud),
+    NavItem(2, "Профили", Icons.Outlined.Folder),
+    NavItem(3, "Обход", Icons.Outlined.FilterList),
+    NavItem(4, "Логи", Icons.Outlined.Terminal),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -559,7 +548,6 @@ fun MainScreen(
                 )
             }
         }
-
     }
 
     if (!hasSeenWelcomeDialog) {
@@ -883,7 +871,7 @@ private fun ProxyNavigationBar(
                             Box(contentAlignment = Alignment.TopEnd) {
                                 Icon(
                                     // Плоские outlined-иконки; активная вкладка — через цветной контейнер.
-                                    imageVector = item.unselectedIcon,
+                                    imageVector = item.icon,
                                     contentDescription = item.label,
                                     modifier = Modifier.size(22.dp),
                                     tint = iconColor
@@ -927,26 +915,6 @@ private fun openReleaseUrl(context: Context, url: String) {
         Toast.makeText(context, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show()
     }
 }
-
-private fun android16OrbShape(points: Int, innerRatio: Float): Shape = GenericShape { size, _ ->
-    val centerX = size.width / 2f
-    val centerY = size.height / 2f
-    val outerRadius = min(size.width, size.height) / 2f
-    val innerRadius = outerRadius * innerRatio
-
-    for (i in 0 until points * 2) {
-        val angle = (-PI / 2.0) + (i * PI / points)
-        val radius = if (i % 2 == 0) outerRadius else innerRadius
-        val x = centerX + (radius * cos(angle)).toFloat()
-        val y = centerY + (radius * sin(angle)).toFloat()
-        if (i == 0) moveTo(x, y) else lineTo(x, y)
-    }
-    close()
-}
-
-private val Android16OrbLarge: Shape = android16OrbShape(points = 18, innerRatio = 0.90f)
-private val Android16OrbMedium: Shape = android16OrbShape(points = 20, innerRatio = 0.92f)
-private val Android16OrbSmall: Shape = android16OrbShape(points = 16, innerRatio = 0.88f)
 
 @Composable
 private fun AppBackdrop(modifier: Modifier = Modifier) {

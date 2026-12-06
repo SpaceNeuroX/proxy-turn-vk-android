@@ -114,9 +114,9 @@ type Dispatcher struct {
 	// отличить "трафик из TUN не читается вообще" от "читается, но дропается
 	// из-за перегруженных воркеров" — оба выглядят одинаково снаружи (сервер
 	// не видит пакетов от клиента), но чинятся по-разному.
-	tunReadCount    uint64
-	tunSentCount    uint64
-	tunDroppedCount uint64
+	tunReadCount    atomic.Uint64
+	tunSentCount    atomic.Uint64
+	tunDroppedCount atomic.Uint64
 }
 
 func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) *Dispatcher {
@@ -258,18 +258,18 @@ func (d *Dispatcher) readLoop() {
 		d.stats.TotalBytesUp.Add(int64(n))
 
 		if d.tunFile != nil {
-			c := atomic.AddUint64(&d.tunReadCount, 1)
+			c := d.tunReadCount.Add(1)
 			if c%200 == 0 {
 				rawDiagf("readLoop: прочитано из TUN=%d отправлено=%d дропнуто=%d",
-					c, atomic.LoadUint64(&d.tunSentCount), atomic.LoadUint64(&d.tunDroppedCount))
+					c, d.tunSentCount.Load(), d.tunDroppedCount.Load())
 			}
 		}
 
 		if atomic.CompareAndSwapUint32(&d.firstPktUp, 0, 1) {
 			if d.tunFile != nil {
-				log.Printf("[ДИСП] [ДЕБАГ] Получен ПЕРВЫЙ пакет от TUN (%d байт)", n)
+				log.Printf("[ДИСП] Первый пакет из TUN (%d байт)", n)
 			} else {
-				log.Printf("[ДИСП] [ДЕБАГ] Получен ПЕРВЫЙ пакет от локального WireGuard (%d байт) с адреса %s", n, addr.String())
+				log.Printf("[ДИСП] Первый пакет от WireGuard (%d байт, %s)", n, addr.String())
 			}
 		}
 
@@ -299,7 +299,7 @@ func (d *Dispatcher) readLoop() {
 		// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
 		// чтобы пакеты одного потока не перемешивались между relay.
 		if d.tunFile != nil && d.pinner.send(d.workers, pkt, now) {
-			atomic.AddUint64(&d.tunSentCount, 1)
+			d.tunSentCount.Add(1)
 			d.mu.Unlock()
 			continue
 		}
@@ -328,7 +328,7 @@ func (d *Dispatcher) readLoop() {
 			}
 			if sentPrio {
 				if d.tunFile != nil {
-					atomic.AddUint64(&d.tunSentCount, 1)
+					d.tunSentCount.Add(1)
 				}
 				d.mu.Unlock()
 				continue
@@ -382,7 +382,7 @@ func (d *Dispatcher) readLoop() {
 
 		if sent {
 			if d.tunFile != nil {
-				atomic.AddUint64(&d.tunSentCount, 1)
+				d.tunSentCount.Add(1)
 			}
 		} else {
 			// Все workers перегружены — сдвигаем указатель, пакет дропается
@@ -390,7 +390,7 @@ func (d *Dispatcher) readLoop() {
 			d.rrCount = 0
 			putPktBuf(pkt)
 			if d.tunFile != nil {
-				c := atomic.AddUint64(&d.tunDroppedCount, 1)
+				c := d.tunDroppedCount.Add(1)
 				if c == 1 || c%50 == 0 {
 					rawDiagf("readLoop: пакет из TUN ДРОПНУТ — все воркеры перегружены (дропнуто всего=%d)", c)
 				}
@@ -416,7 +416,7 @@ func (d *Dispatcher) writeLoop() {
 		case pkt := <-d.ReturnCh:
 			if d.tunFile != nil {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
+					log.Printf("[ДИСП] Первый пакет в TUN (%d байт)", len(pkt))
 				}
 				if _, err := d.tunFile.Write(pkt); err != nil {
 					if d.ctx.Err() != nil {
@@ -439,7 +439,7 @@ func (d *Dispatcher) writeLoop() {
 			}
 			addr := *addrPtr
 			if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному WireGuard (%d байт) на адрес %s", len(pkt), addr.String())
+				log.Printf("[ДИСП] Первый пакет в WireGuard (%d байт, %s)", len(pkt), addr.String())
 			}
 			if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
 				if d.ctx.Err() != nil {

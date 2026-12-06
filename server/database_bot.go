@@ -68,52 +68,6 @@ func passwordEntryHasDevice(entry *PasswordEntry, deviceID string) bool {
 	return false
 }
 
-func deviceOwnerIDLocked(deviceID string) (string, bool) {
-	dev := db.Devices[deviceID]
-	if dev == nil {
-		return "", true
-	}
-	owners := make(map[string]struct{}, 2)
-	if dev.OwnerID != "" {
-		owners[dev.OwnerID] = struct{}{}
-	}
-	if dev.RawOwnerID != "" {
-		owners[dev.RawOwnerID] = struct{}{}
-	}
-	for password, entry := range db.Passwords {
-		if passwordEntryHasDevice(entry, deviceID) {
-			owners[wrapKeyID(password)] = struct{}{}
-		}
-	}
-	if len(owners) > 1 {
-		return "", false
-	}
-	for ownerID := range owners {
-		return ownerID, true
-	}
-	return "", true
-}
-
-func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *PasswordEntry) bool {
-	dev := db.Devices[deviceID]
-	if dev == nil {
-		return true
-	}
-	ownerID, consistent := deviceOwnerIDLocked(deviceID)
-	if !consistent {
-		return false
-	}
-	requestedOwnerID := wrapKeyID(password)
-	if ownerID != "" {
-		return ownerID == requestedOwnerID
-	}
-	if !isMain && !passwordEntryHasDevice(entry, deviceID) {
-		return false
-	}
-	dev.OwnerID = requestedOwnerID
-	return true
-}
-
 func setDeviceOwner(dev *ClientDevice, password string) {
 	if dev != nil {
 		dev.OwnerID = wrapKeyID(password)
@@ -148,84 +102,6 @@ func generatedOwnerEntryLocked(dev *ClientDevice, deviceID string) *PasswordEntr
 		dev.OwnerID = wrapKeyID(ownerPassword)
 	}
 	return ownerEntry
-}
-
-func entryDeviceIDs(entry *PasswordEntry) []string {
-	if entry == nil {
-		return nil
-	}
-	ids := append([]string(nil), entry.DeviceIDs...)
-	if len(ids) == 0 && entry.DeviceID != "" && entry.DeviceID != "multi" {
-		ids = append(ids, entry.DeviceID)
-	}
-	return ids
-}
-
-func removeEntryDeviceBinding(entry *PasswordEntry, deviceID string) {
-	ids := entryDeviceIDs(entry)
-	filtered := ids[:0]
-	for _, id := range ids {
-		if id != deviceID {
-			filtered = append(filtered, id)
-		}
-	}
-	entry.DeviceIDs = filtered
-	switch len(filtered) {
-	case 0:
-		entry.DeviceID = ""
-	case 1:
-		entry.DeviceID = filtered[0]
-	default:
-		entry.DeviceID = "multi"
-	}
-}
-
-func reconcileDeviceOwnershipLocked() {
-	claims := make(map[string]map[string]struct{})
-	for password, entry := range db.Passwords {
-		ownerID := wrapKeyID(password)
-		for _, deviceID := range entryDeviceIDs(entry) {
-			if claims[deviceID] == nil {
-				claims[deviceID] = make(map[string]struct{})
-			}
-			claims[deviceID][ownerID] = struct{}{}
-		}
-	}
-	for deviceID, owners := range claims {
-		dev := db.Devices[deviceID]
-		if dev == nil {
-			for password, entry := range db.Passwords {
-				if _, claimed := owners[wrapKeyID(password)]; claimed {
-					removeEntryDeviceBinding(entry, deviceID)
-				}
-			}
-			continue
-		}
-		knownOwner := dev.OwnerID
-		if knownOwner == "" {
-			knownOwner = dev.RawOwnerID
-		}
-		if knownOwner == "" && len(owners) == 1 {
-			for ownerID := range owners {
-				knownOwner = ownerID
-			}
-			dev.OwnerID = knownOwner
-		}
-		if knownOwner == "" || len(owners) > 1 {
-			for _, entry := range db.Passwords {
-				removeEntryDeviceBinding(entry, deviceID)
-			}
-			delete(db.Devices, deviceID)
-			log.Printf("[SECURITY] Удалена неоднозначная привязка устройства %s", deviceID)
-			continue
-		}
-		dev.OwnerID = knownOwner
-		for password, entry := range db.Passwords {
-			if passwordEntryHasDevice(entry, deviceID) && wrapKeyID(password) != knownOwner {
-				removeEntryDeviceBinding(entry, deviceID)
-			}
-		}
-	}
 }
 
 func (entry *PasswordEntry) canConnectAndBind(deviceID string) bool {
@@ -771,17 +647,13 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 						continue
 					}
 					txt := fmt.Sprintf("👤 *Имя:* %s\n🔑 *Пароль:* `%s`\n", passwordEntryLabel(entry, pass, 0), pass)
-					if entry.VkHash != "" {
-						ports := entry.Ports
-						if ports == "" {
-							ports = "56000,56001,9000"
-						}
-						pts := strings.Split(ports, ",")
+					{
 						srvIP := getPublicIP()
-						link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], pass, entry.VkHash)
 						qwdttLink := buildQwdttLink(passwordEntryLabel(entry, pass, 0), srvIP, entry.VkHash, pass)
 						txt += fmt.Sprintf("🔗 *Ссылка qWDTT:* `%s`\n", qwdttLink)
-						txt += fmt.Sprintf("🔗 *Legacy ссылка:* `%s`\n", link)
+						if link := legacyWdttLink(srvIP, entry.Ports, pass, entry.VkHash); link != "" {
+							txt += fmt.Sprintf("🔗 *Legacy ссылка:* `%s`\n", link)
+						}
 					}
 					if entry.IsDeactivated {
 						txt += "🔴 Статус: *ДЕАКТИВИРОВАН*\n"
@@ -930,7 +802,7 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				} else if data == "ports_def" {
 					tempPorts = "56000,56001,9000"
 					waitingForHash = true
-					sendTelegram(token, adminID, "🔑 Укажите VK хеш (или несколько через запятую):", nil)
+					sendTelegram(token, adminID, vkHashPrompt, nil)
 
 				} else if data == "ports_custom" {
 					waitingForPorts = true
@@ -1111,7 +983,7 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				waitingForPorts = false
 				tempPorts = fmt.Sprintf("%s,%s,%s", p1, p2, p3)
 				waitingForHash = true
-				sendTelegram(token, adminID, "🔑 Укажите VK хеш (или несколько через запятую):", nil)
+				sendTelegram(token, adminID, vkHashPrompt, nil)
 				continue
 			}
 
@@ -1121,22 +993,21 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 					sendTelegram(token, adminID, "❌ Пожалуйста, отправьте только хеш (или несколько хешей через запятую). Ссылки не поддерживаются.", nil)
 					continue
 				}
-				if hash == "" {
-					sendTelegram(token, adminID, "❌ Хеш не должен быть пустым.", nil)
-					continue
+				if hash == "-" {
+					hash = ""
 				}
 				waitingForHash = false
 
 				if targetPassword == "main" {
 					targetPassword = ""
 					srvIP := getPublicIP()
-					pts := strings.Split(tempPorts, ",")
-					link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], db.MainPassword, hash)
-
 					mainName := fmt.Sprintf("qWDTT - Main (%s)", srvIP)
 					qwdttLink := buildQwdttLink(mainName, srvIP, hash, db.MainPassword)
 
-					msgText := fmt.Sprintf("🔗 *Ссылка для главного пароля:*\n`%s`\n\n🔗 *Быстрая ссылка qWDTT:* `%s`", link, qwdttLink)
+					msgText := fmt.Sprintf("🔗 *Быстрая ссылка qWDTT для главного пароля:* `%s`", qwdttLink)
+					if link := legacyWdttLink(srvIP, tempPorts, db.MainPassword, hash); link != "" {
+						msgText += fmt.Sprintf("\n\n🔗 *Legacy ссылка:*\n`%s`", link)
+					}
 					sendTelegram(token, adminID, msgText, nil)
 
 					configJSON := buildQwdttConf(mainName, srvIP, hash, db.MainPassword)
@@ -1189,12 +1060,12 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 
 				expDate := time.Unix(expiresAt, 0).Format("02.01.2006")
 				srvIP := getPublicIP()
-				pts := strings.Split(tempPorts, ",")
-				link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], newPass, hash)
-
 				qwdttLink := buildQwdttLink(newLabel, srvIP, hash, newPass)
 
-				msgText := fmt.Sprintf("👤 Имя: *%s*\n🔑 Новый пароль:\n`%s`\n\n⏰ Действует %d дн. (до %s)\n📱 Лимит: %d устройств\nОжидает первого подключения\n\n🔗 *Быстрая ссылка qWDTT:* `%s`\n\n🔗 *Legacy ссылка:* `%s`", newLabel, newPass, tempDays, expDate, tempMaxDevs, qwdttLink, link)
+				msgText := fmt.Sprintf("👤 Имя: *%s*\n🔑 Новый пароль:\n`%s`\n\n⏰ Действует %d дн. (до %s)\n📱 Лимит: %d устройств\nОжидает первого подключения\n\n🔗 *Быстрая ссылка qWDTT:* `%s`", newLabel, newPass, tempDays, expDate, tempMaxDevs, qwdttLink)
+				if link := legacyWdttLink(srvIP, tempPorts, newPass, hash); link != "" {
+					msgText += fmt.Sprintf("\n\n🔗 *Legacy ссылка:* `%s`", link)
+				}
 				sendTelegram(token, adminID, msgText, nil)
 
 				configJSON := buildQwdttConf(newLabel, srvIP, hash, newPass)

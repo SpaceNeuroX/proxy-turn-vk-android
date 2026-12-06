@@ -102,6 +102,9 @@ func withFakeSource(t *testing.T, post teamsPost) *int {
 	reset := func() {
 		teamsLastFetch, teamsLockedUntil, teamsRecent = time.Time{}, time.Time{}, nil
 		setTeamsCacheFile("")
+		teamsStoreMu.Lock()
+		teamsTrackUse, teamsOwnPending = false, map[string]bool{}
+		teamsStoreMu.Unlock()
 	}
 	reset()
 	teamsRetryDelay = time.Millisecond
@@ -138,12 +141,54 @@ func TestTeamsDiskCacheSurvivesRestartAndDrop(t *testing.T) {
 	if *mints != 3 {
 		t.Fatalf("mints = %d, want 3", *mints)
 	}
-	if _, ok := loadTeamsStored(getCacheID(100), time.Now().Add(teamsReuseMaxAge+time.Minute)); ok {
-		t.Error("stale entry reused")
+	if _, ok := loadTeamsStored(getCacheID(100), time.Now().Add(7*time.Hour)); !ok {
+		t.Error("entry with 50 min left not reused")
+	}
+	if _, ok := loadTeamsStored(getCacheID(100), time.Now().Add(8*time.Hour-teamsExpiryMargin-teamsReuseMinLeft)); ok {
+		t.Error("entry about to expire reused")
 	}
 	info, err := os.Stat(teamsCacheFile)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("cache file mode: %v %v", info, err)
+	}
+}
+
+// Креды, на которых за запуск не поднялся ни один поток, следующий запуск
+// выбрасывает; подтверждённые — берёт снова.
+func TestTeamsPendingCredsDroppedNextRun(t *testing.T) {
+	mints := withFakeSource(t, fakeTeams(t, time.Now(), goodTurnReply()))
+	setTeamsCacheFile(filepath.Join(t.TempDir(), "creds.json"))
+	fetch := func() {
+		t.Helper()
+		if _, err := fetchTeamsCredentials(context.Background(), teamsLinkPlaceholder, 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newRun := func() {
+		teamsStoreMu.Lock()
+		teamsTrackUse, teamsOwnPending = true, map[string]bool{}
+		teamsStoreMu.Unlock()
+		teamsLastFetch = time.Time{}
+	}
+
+	newRun()
+	fetch() // новый гость, запись на проверке
+	fetch() // тот же запуск: своя запись, не выбрасываем
+	if *mints != 1 {
+		t.Fatalf("mints = %d, want 1", *mints)
+	}
+
+	newRun()
+	fetch() // прошлый запуск поток не поднял — новый гость
+	if *mints != 2 {
+		t.Fatalf("mints = %d, want 2", *mints)
+	}
+	confirmTeamsStored(getCacheID(100))
+
+	newRun()
+	fetch() // подтверждённые креды берём снова
+	if *mints != 2 {
+		t.Fatalf("mints = %d, want 2 after confirmed run", *mints)
 	}
 }
 

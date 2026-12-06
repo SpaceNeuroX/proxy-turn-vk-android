@@ -10,6 +10,7 @@ import (
 	"log"
 	neturl "net/url"
 	"os"
+	"strings"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	tlsclient "github.com/bogdanfinn/tls-client"
@@ -146,7 +147,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		return "", "", nil, newVKCallsFailure("setup", vkCallsFailureSetup, fmt.Errorf("create tls client: %w", err))
 	}
 
-	log.Printf("[STREAM %d] [VKCalls] Identity - Name: %s | device_id=%s | TLS=Chrome_146 | UA: %s", streamID, name, deviceID, profile.UserAgent)
+	log.Printf("[STREAM %d] [VKCalls] Имя: %s, device_id=%s, UA: %s", streamID, name, deviceID, profile.UserAgent)
 
 	doRequest := func(step string, url string) (map[string]interface{}, error) {
 		req, err := fhttp.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(nil))
@@ -164,7 +165,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		}
 		defer func() {
 			if closeErr := httpResp.Body.Close(); closeErr != nil {
-				log.Printf("close response body: %s", closeErr)
+				log.Printf("[VKCalls] Ошибка закрытия ответа: %v", closeErr)
 			}
 		}()
 
@@ -195,7 +196,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp1)))
 	}
 	anonymTokenEnc := neturl.QueryEscape(anonymToken)
-	log.Printf("[STREAM %d] [VKCalls] step1 OK, anonymous_token (%d chars)", streamID, len(anonymToken))
+	log.Printf("[STREAM %d] [VKCalls] Шаг 1: anonymous_token получен (%d симв.)", streamID, len(anonymToken))
 
 	step2 := "step2 messages.getCallPreview"
 	step2URL := fmt.Sprintf(
@@ -208,9 +209,9 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	}
 	if apiErr := vkCallsAPIError(resp2); apiErr != nil {
 		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
-			log.Printf("[STREAM %d] [VKCalls] step2 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
+			log.Printf("[STREAM %d] [VKCalls] Шаг 2: VK просит капчу (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
-			log.Printf("[STREAM %d] [VKCalls] step2 non-retryable call error: %v", streamID, callErr)
+			log.Printf("[STREAM %d] [VKCalls] Шаг 2: ошибка звонка, повтор бесполезен: %v", streamID, callErr)
 		}
 		return "", "", nil, newVKCallsFailure(step2, vkCallsAPIErrorKind(apiErr), apiErr)
 	}
@@ -223,7 +224,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	if err != nil {
 		return "", "", nil, newVKCallsFailure(step2, vkCallsFailureParse, fmt.Errorf("parse secret: %w", err))
 	}
-	log.Printf("[STREAM %d] [VKCalls] step2 OK, user_id=%s, secret (%d chars)", streamID, userIDStr, len(secret))
+	log.Printf("[STREAM %d] [VKCalls] Шаг 2: user_id=%s, secret получен (%d симв.)", streamID, userIDStr, len(secret))
 
 	step3 := "step3 messages.getAnonymCallToken"
 	step3URL := fmt.Sprintf(
@@ -237,9 +238,9 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	}
 	if apiErr := vkCallsAPIError(resp3); apiErr != nil {
 		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
-			log.Printf("[STREAM %d] [VKCalls] step3 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
+			log.Printf("[STREAM %d] [VKCalls] Шаг 3: VK просит капчу (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
-			log.Printf("[STREAM %d] [VKCalls] step3 non-retryable call error: %v", streamID, callErr)
+			log.Printf("[STREAM %d] [VKCalls] Шаг 3: ошибка звонка, повтор бесполезен: %v", streamID, callErr)
 		}
 		return "", "", nil, newVKCallsFailure(step3, vkCallsAPIErrorKind(apiErr), apiErr)
 	}
@@ -247,7 +248,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	if err != nil {
 		return "", "", nil, newVKCallsFailure(step3, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp3)))
 	}
-	log.Printf("[STREAM %d] [VKCalls] step3 OK, OK anonymToken (%d chars)", streamID, len(okAnonymToken))
+	log.Printf("[STREAM %d] [VKCalls] Шаг 3: OK anonymToken получен (%d симв.)", streamID, len(okAnonymToken))
 
 	okDeviceID := uuid.New().String()
 	step4 := "step4 auth.anonymLogin"
@@ -264,7 +265,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	if err != nil {
 		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse session_key: %w (resp: %s)", err, truncateVKCallsResp(resp4)))
 	}
-	log.Printf("[STREAM %d] [VKCalls] step4 OK, OK session_key (%d chars)", streamID, len(sessionKey))
+	log.Printf("[STREAM %d] [VKCalls] Шаг 4: OK session_key получен (%d симв.)", streamID, len(sessionKey))
 
 	step5 := "step5 vchat.joinConversationByLink"
 	step5URL := fmt.Sprintf(
@@ -292,7 +293,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("turn_server.urls empty"))
 	}
 
-	log.Printf("[STREAM %d] [VKCalls] SUCCESS, TURN urls=%d", streamID, len(addrs))
+	log.Printf("[STREAM %d] [VKCalls] Готово, TURN %s", streamID, strings.Join(addrs, ", "))
 	return user, pass, addrs, nil
 }
 
@@ -341,7 +342,7 @@ func parseVKCallsTURNAddresses(resp map[string]interface{}) []string {
 	for i, u := range urls {
 		s, ok := u.(string)
 		if !ok {
-			log.Printf("[VKCalls] turn_server.urls[%d]=<non-string %T>, skipping", i, u)
+			log.Printf("[VKCalls] turn_server.urls[%d]: не строка (%T), пропускаю", i, u)
 			continue
 		}
 		log.Printf("[VKCalls] turn_server.urls[%d]=%s", i, s)
@@ -365,7 +366,7 @@ func vkCallsAPIError(resp map[string]interface{}) error {
 	}
 	if int(code) == 14 {
 		if errJSON, err := json.Marshal(errObj); err == nil {
-			log.Printf("[VKCalls] captcha error response: %s", truncateVKCallsLog(string(errJSON), 300))
+			log.Printf("[VKCalls] Ответ VK с капчей: %s", truncateVKCallsLog(string(errJSON), 300))
 		}
 		return parseVkCaptchaError(errObj)
 	}

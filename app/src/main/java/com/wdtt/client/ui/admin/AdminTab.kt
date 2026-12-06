@@ -71,7 +71,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.client.AdminApiClient
 import com.wdtt.client.ManagedServer
 import com.wdtt.client.WDTTColors
@@ -320,7 +319,11 @@ fun AccessListScreen(server: ManagedServer, onBack: () -> Unit) {
                 scope.launch {
                     val result = AdminApiClient.createPassword(deployIp, serverPort, deployMainPassword, vkHash, days ?: 30, maxDevices, label)
                     if (result is AdminApiClient.Result.Failure) {
-                        errorMessage = result.message
+                        errorMessage = if (result.message.contains("vk_hash is required")) {
+                            "Этот сервер не создаёт доступ без VK хеша. Укажите хеш."
+                        } else {
+                            result.message
+                        }
                     } else {
                         showCreateSheet = false
                     }
@@ -342,7 +345,7 @@ fun AccessListScreen(server: ManagedServer, onBack: () -> Unit) {
                         adminPassword = deployMainPassword,
                         password = entry.password,
                         label = label,
-                        vkHash = vkHash,
+                        vkHash = vkHash.takeIf { it.isNotEmpty() || entry.vkHash.isNotEmpty() },
                         maxDevices = maxDevices,
                         days = days,
                     )
@@ -657,7 +660,7 @@ private fun PasswordFormSheet(
             )
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "VK хеши",
+                    "VK хеши (не обязательно)",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -735,7 +738,6 @@ private fun PasswordFormSheet(
                     val maxDevices = maxDevicesInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
                     onSubmit(label.trim(), combinedHashes, days, maxDevices)
                 },
-                enabled = combinedHashes.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(if (isEdit) "Сохранить" else "Создать")
@@ -786,7 +788,7 @@ private fun PasswordDetailsSheet(
         // wdtt://<server_ip>:<dtls_port>:<wg_port>:<local_port>:<password>:<vk_hash>
         // wg_port/local_port тут неизвестны админ-API — используем те же
         // дефолты, что и остальной клиент (56001/9000).
-        "wdtt://$host:$port:56001:9000:${entry.password}:${entry.vkHash}"
+        if (entry.vkHash.isBlank()) "" else "wdtt://$host:$port:56001:9000:${entry.password}:${entry.vkHash}"
     }
 
     LaunchedEffect(qwdttLink) {
@@ -852,13 +854,15 @@ private fun PasswordDetailsSheet(
                     clipboard.setText(AnnotatedString(qwdttLink))
                 },
             )
-            LinkRow(
-                label = "Ссылка WDTT (легаси)",
-                value = wdttLink,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(wdttLink))
-                },
-            )
+            if (wdttLink.isNotEmpty()) {
+                LinkRow(
+                    label = "Ссылка WDTT (легаси)",
+                    value = wdttLink,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(wdttLink))
+                    },
+                )
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 

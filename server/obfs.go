@@ -30,67 +30,6 @@ type ObfsConfig struct {
 var aeadCache sync.Map
 var wrapCredentialBindings sync.Map
 
-const replayWindowSpan = uint64(4096 * 961)
-const replayWindowMaxEntries = 8192
-
-type replayWindow struct {
-	mu          sync.Mutex
-	seen        map[[12]byte]uint64
-	ssrc        uint32
-	highestTime uint64
-	initialized bool
-}
-
-func (w *replayWindow) accept(wire []byte) bool {
-	if len(wire) < rtpHeaderLen {
-		return false
-	}
-	ssrc := binary.BigEndian.Uint32(wire[8:12])
-	seq := binary.BigEndian.Uint16(wire[2:4])
-	ts := binary.BigEndian.Uint32(wire[4:8])
-	var nonce [12]byte
-	copy(nonce[:], obfsBuildNonce(ssrc, seq, ts))
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.initialized {
-		w.ssrc = ssrc
-		w.highestTime = uint64(ts)
-		w.seen = make(map[[12]byte]uint64, 4096)
-		w.initialized = true
-	} else if w.ssrc != ssrc {
-		return false
-	}
-	if _, exists := w.seen[nonce]; exists {
-		return false
-	}
-	base := w.highestTime &^ uint64(0xffffffff)
-	extended := base | uint64(ts)
-	if extended+(1<<31) < w.highestTime {
-		extended += 1 << 32
-	} else if extended > w.highestTime+(1<<31) && extended >= 1<<32 {
-		extended -= 1 << 32
-	}
-	if extended+replayWindowSpan < w.highestTime {
-		return false
-	}
-	if extended > w.highestTime {
-		w.highestTime = extended
-	}
-	if len(w.seen) >= replayWindowMaxEntries {
-		cutoff := w.highestTime - min(w.highestTime, replayWindowSpan)
-		for value, packetTime := range w.seen {
-			if packetTime < cutoff {
-				delete(w.seen, value)
-			}
-		}
-		if len(w.seen) >= replayWindowMaxEntries {
-			return false
-		}
-	}
-	w.seen[nonce] = extended
-	return true
-}
-
 func getAEAD(key []byte) (cipher.AEAD, error) {
 	if len(key) != wrapKeyLen {
 		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
@@ -113,13 +52,6 @@ func evictAEAD(key []byte) {
 	}
 }
 
-type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
-}
-
 func NewObfsConfig(mode string) (*ObfsConfig, error) {
 	var buf [4]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -138,31 +70,6 @@ func NewObfsConfig(mode string) (*ObfsConfig, error) {
 	}, nil
 }
 
-func NewObfsState() (*ObfsState, error) {
-	var buf [6]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return nil, err
-	}
-	return &ObfsState{
-		initSeq: binary.BigEndian.Uint16(buf[0:2]),
-		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
-	}, nil
-}
-
-func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
-	n := make([]byte, 12)
-	binary.BigEndian.PutUint32(n[0:4], ssrc)
-	binary.BigEndian.PutUint16(n[4:6], seq)
-	binary.BigEndian.PutUint32(n[8:12], ts)
-	return n
-}
-
-// rtpHeaderLen — bare 12-байтный RTP заголовок, без RFC 8285 extension.
-// Должно совпадать байт-в-байт с go_client/obfs.go — отдельный Go-модуль,
-// общий код не шарится.
-const rtpHeaderLen = 12
-
 // obfsWrapPacket упаковывает payload в RTP-obfs кадр. dst переиспользуется
 // как выходной буфер, если его вместимости хватает (передайте nil, чтобы
 // всегда аллоцировать новый — используется клиентской стороной go_client,
@@ -174,25 +81,21 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
-	state.mu.Lock()
-	c := state.count
-	state.count++
-	state.mu.Unlock()
-
-	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
-
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
-	padRand := 0
-	if cfg.PaddingMax > 0 {
-		var rndBuf [1]byte
-		if _, err := rand.Read(rndBuf[:]); err != nil {
-			return nil, fmt.Errorf("obfs: padding random: %w", err)
-		}
-		padRand = int(rndBuf[0]) % cfg.PaddingMax
+	f, err := state.next(cfg, len(payload))
+	if err != nil {
+		return nil, err
 	}
-	padTotal := padRand + 1
-	outLen := rtpHeaderLen + len(payload) + chacha20poly1305.Overhead + padTotal
+	nonce := obfsBuildNonce(f.ssrc, f.seq, f.ts)
+
+	padTotal, err := obfsShape(cfg, &f, len(payload))
+	if err != nil {
+		return nil, fmt.Errorf("obfs: padding random: %w", err)
+	}
+	headerLen := rtpHeaderLenLegacy
+	if f.ext {
+		headerLen = rtpHeaderLenFull
+	}
+	outLen := headerLen + len(payload) + chacha20poly1305.Overhead + padTotal
 	out := dst
 	if cap(out) < outLen {
 		out = make([]byte, outLen)
@@ -200,24 +103,22 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 		out = out[:outLen]
 	}
 
-	out[0] = 0x80 | 0x20 // V=2, X=0 (no extension), P=1 (padding present)
-	out[1] = cfg.PayloadType & 0x7F
-	binary.BigEndian.PutUint16(out[2:4], seq)
-	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	putRTPHeader(out, f, padTotal > 0)
 
 	aead, err := getAEAD(key)
 	if err != nil {
 		return nil, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	sealed := aead.Seal(out[rtpHeaderLen:rtpHeaderLen], nonce, payload, out[:rtpHeaderLen])
-	padStart := rtpHeaderLen + len(sealed)
-	if padRand > 0 {
-		if _, err := rand.Read(out[padStart : padStart+padRand]); err != nil {
+	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
+	padStart := headerLen + len(sealed)
+	if padTotal > 1 {
+		if _, err := rand.Read(out[padStart : padStart+padTotal-1]); err != nil {
 			return nil, fmt.Errorf("obfs: padding bytes: %w", err)
 		}
 	}
-	out[outLen-1] = byte(padTotal)
+	if padTotal > 0 {
+		out[outLen-1] = byte(padTotal)
+	}
 	return out, nil
 }
 
@@ -225,11 +126,18 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if len(key) != wrapKeyLen {
 		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
 	}
-	if len(wire) < rtpHeaderLen+1 {
+	if len(wire) < rtpHeaderLenLegacy+1 {
 		return 0, errors.New("obfs: packet too short")
 	}
 	if (wire[0] >> 6) != 2 {
 		return 0, errors.New("obfs: not RTP v2")
+	}
+	headerLen, err := rtpHeaderLength(wire)
+	if err != nil {
+		return 0, err
+	}
+	if len(wire) < headerLen+1 {
+		return 0, errors.New("obfs: packet too short for declared extension")
 	}
 	seq := binary.BigEndian.Uint16(wire[2:4])
 	ts := binary.BigEndian.Uint32(wire[4:8])
@@ -238,12 +146,12 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
 		padLen := int(wire[len(wire)-1])
-		if padLen == 0 || padLen > payloadEnd-rtpHeaderLen {
+		if padLen == 0 || padLen > payloadEnd-headerLen {
 			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
 		}
 		payloadEnd -= padLen
 	}
-	ciphertextLen := payloadEnd - rtpHeaderLen
+	ciphertextLen := payloadEnd - headerLen
 	if ciphertextLen <= chacha20poly1305.Overhead {
 		return 0, errors.New("obfs: no payload")
 	}
@@ -255,14 +163,14 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	plain, err := aead.Open(dst[:0], nonce, wire[rtpHeaderLen:payloadEnd], wire[:rtpHeaderLen])
+	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
 	}
 	return len(plain), nil
 }
 func obfsIsRTPPacket(wire []byte) bool {
-	if len(wire) < rtpHeaderLen+1 {
+	if len(wire) < rtpHeaderLenLegacy+1 {
 		return false
 	}
 	if (wire[0] >> 6) != 2 {
@@ -326,6 +234,8 @@ type wrapPacketConn struct {
 	obfsCfg   *ObfsConfig
 	obfsWrite *ObfsState
 	replay    replayWindow
+	peerExt   int32
+	peerDual  int32
 }
 
 func wrapConnectionBindingID(local, remote net.Addr) string {
@@ -351,16 +261,15 @@ func connectionCredentialMatches(conn net.Conn, password string) bool {
 // поэтому 1700 с запасом хватает под len(p)+80.
 var wrapReadBufPool = sync.Pool{
 	New: func() interface{} {
-		b := make([]byte, 1700)
+		b := make([]byte, 1800)
 		return &b
 	},
 }
 
 func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	// Extra space for RTP header (12) + AEAD tag (16) + padding.
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)
-	need := len(p) + 80
+	need := len(p) + 128
 	if cap(*bufPtr) < need {
 		*bufPtr = make([]byte, need)
 	}
@@ -412,11 +321,13 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				c.obfsCfg.PaddingMax = 60
 			}
 		}
+		writeState.AnnounceDual()
 		c.obfsWrite = writeState
 		atomic.StoreInt32(&c.selected, 1)
-		if !c.replay.accept(raw) {
+		if !c.replay.accept(c.key, raw) {
 			return 0, addr, errors.New("wrap: replay")
 		}
+		c.notePeerExtension(raw)
 		if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
 			log.Printf("[WRAP] OK: ключ выбран для %s (keys=%d)", addr.String(), c.keys.Count())
 		}
@@ -431,8 +342,9 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if uErr2 == nil {
 			if !bytes.Equal(key, c.key) {
 				c.replay = replayWindow{}
+				atomic.StoreInt32(&c.peerDual, 0)
 			}
-			if !c.replay.accept(raw) {
+			if !c.replay.accept(key, raw) {
 				return 0, addr, errors.New("wrap: replay")
 			}
 			cfg, cfgErr := NewObfsConfig("audio")
@@ -454,16 +366,28 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 					c.obfsCfg.PaddingMax = 60
 				}
 			}
+			writeState.AnnounceDual()
 			c.obfsWrite = writeState
+			c.notePeerExtension(raw)
 			log.Printf("[WRAP] Обновлен ключ на лету для %s (пароль изменился/обновился)", addr.String())
 			return m2, addr, nil
 		}
 		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
 	}
-	if !c.replay.accept(raw) {
+	if !c.replay.accept(c.key, raw) {
 		return 0, addr, errors.New("wrap: replay")
 	}
+	c.notePeerExtension(raw)
 	return m, addr, nil
+}
+
+func (c *wrapPacketConn) notePeerExtension(raw []byte) {
+	if obfsPeerWantsExtension(raw) {
+		atomic.StoreInt32(&c.peerExt, 1)
+	}
+	if obfsPeerAcceptsDual(raw) || c.replay.paired() {
+		atomic.StoreInt32(&c.peerDual, 1)
+	}
 }
 
 func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -480,7 +404,14 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			return 0, fmt.Errorf("wrap: random state: %w", stateErr)
 		}
 		c.obfsCfg = cfg
+		writeState.AnnounceDual()
 		c.obfsWrite = writeState
+	}
+	if atomic.LoadInt32(&c.peerExt) == 1 {
+		c.obfsWrite.EnableExtension()
+	}
+	if atomic.LoadInt32(&c.peerDual) == 1 {
+		c.obfsWrite.EnableDual(c.key, c.obfsCfg.SSRC)
 	}
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)

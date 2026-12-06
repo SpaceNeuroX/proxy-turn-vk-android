@@ -102,23 +102,6 @@ func dohHostHeader(endpoint string) string {
 	}
 }
 
-func formatDoHEndpoints(endpoints []string) string {
-	seen := make(map[string]struct{})
-	parts := make([]string, 0, len(endpoints))
-	for _, ep := range endpoints {
-		label := dohEndpointLabel(ep)
-		if label == "" {
-			continue
-		}
-		if _, ok := seen[label]; ok {
-			continue
-		}
-		seen[label] = struct{}{}
-		parts = append(parts, label)
-	}
-	return strings.Join(parts, ", ")
-}
-
 func dohEndpointLabel(endpoint string) string {
 	if host := dohHostHeader(endpoint); host != "" {
 		return host

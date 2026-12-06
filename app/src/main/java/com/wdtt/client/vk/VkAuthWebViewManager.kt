@@ -49,7 +49,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -944,6 +943,12 @@ object VkAuthWebViewManager {
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)
         cm.flush()
+    }
+
+    fun logout() {
+        clearVkAuthCookies()
+        android.webkit.WebStorage.getInstance().deleteAllData()
+        VkCallLiveness.resetToken()
     }
 
     fun authLoadHeaders(): Map<String, String> = mapOf(
