@@ -465,6 +465,9 @@ func RunSession(
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Поток работает: TURN %s (relay %s) → сервер %s", sessionID, turnAddr, relay.LocalAddr(), peer)
+	if getVkAuthMode() == vkAuthModeTeams {
+		confirmTeamsStored(getCacheID(creds.CacheStreamID))
+	}
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{

@@ -529,6 +529,10 @@ func main() {
 		}
 	}()
 
+	if activeVkAuthMode == vkAuthModeTeams {
+		enableTeamsUseTracking()
+	}
+
 	var wg sync.WaitGroup
 	workerIDCounter := 1
 
