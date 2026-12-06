@@ -67,11 +67,14 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if unwrapErr != nil {
 			continue
 		}
-		if !c.replay.accept(wire[:n]) {
+		if !c.replay.accept(c.wrapKey, wire[:n]) {
 			continue
 		}
 		if obfsHasExtension(wire[:n]) {
 			c.writeState.EnableExtension()
+			if c.cfg.Unified && obfsPeerAcceptsDual(wire[:n]) && c.writeState.EnableDual(c.wrapKey, c.cfg.SSRC) {
+				log.Printf("[ПРЯМОЙ] RTP: голос и видео идут отдельными потоками")
+			}
 		}
 		return m, nil
 	}
@@ -323,11 +326,14 @@ func RunSession(
 						log.Printf("[СЕССИЯ #%d] OBFS: не расшифровался пакет (%d байт): %v", sessionID, n, wrapErr)
 						continue
 					}
-					if !replay.accept(payload) {
+					if !replay.accept(tp.WrapKey, payload) {
 						continue
 					}
 					if obfsWriteState != nil && obfsHasExtension(payload) {
 						obfsWriteState.EnableExtension()
+						if dtlsObfsCfg.Unified && obfsPeerAcceptsDual(payload) && obfsWriteState.EnableDual(tp.WrapKey, dtlsObfsCfg.SSRC) {
+							log.Printf("[СЕССИЯ #%d] RTP: голос и видео идут отдельными потоками", sessionID)
+						}
 					}
 					payload = plain[:m]
 				}
@@ -793,7 +799,7 @@ func RunPing(
 				if err != nil {
 					continue
 				}
-				if !replay.accept(payload) {
+				if !replay.accept(tp.WrapKey, payload) {
 					continue
 				}
 				payload = plain[:m]

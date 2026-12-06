@@ -60,13 +60,12 @@ func oldClientUnwrap(key, wire, dst []byte) (int, error) {
 
 func sealLegacy(t *testing.T, key, payload []byte, cfg *ObfsConfig, st *ObfsState, marker bool) []byte {
 	t.Helper()
-	f, err := st.next(cfg.PayloadType)
+	f, err := st.next(cfg, len(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
 	header := make([]byte, rtpHeaderLenLegacy)
-	putRTPHeader(header, f, cfg)
-	header[0] &^= 0x20
+	putRTPHeader(header, f, false)
 	if marker {
 		header[1] |= 0x80
 	}
@@ -139,6 +138,11 @@ type echoServer struct {
 
 func startEchoServer(t *testing.T) *echoServer {
 	t.Helper()
+	return startReplyServer(t, func(p []byte) []byte { return p })
+}
+
+func startReplyServer(t *testing.T, reply func([]byte) []byte) *echoServer {
+	t.Helper()
 	keys := newWrapKeyStore()
 	if err := keys.SetPasswords("echo-main", nil); err != nil {
 		t.Fatal(err)
@@ -167,7 +171,7 @@ func startEchoServer(t *testing.T) *echoServer {
 						}
 						continue
 					}
-					if _, err := pc.WriteTo(buf[:n], addr); err != nil {
+					if _, err := pc.WriteTo(reply(buf[:n]), addr); err != nil {
 						return
 					}
 				}
@@ -217,8 +221,8 @@ func TestServerAnswersOfferingClientWithExtension(t *testing.T) {
 	if reply[0]&0x10 == 0 {
 		t.Fatalf("server answered offering client without extension: % x", reply[:2])
 	}
-	if reply[1]&0x80 != 0 {
-		t.Fatalf("server reply carries marker: % x", reply[:2])
+	if reply[1]&0x80 == 0 {
+		t.Fatalf("server reply does not announce dual streams: % x", reply[:2])
 	}
 	m, err := obfsUnwrapPacket(srv.key, reply, plain)
 	if err != nil || string(plain[:m]) != "hello" {
@@ -278,12 +282,123 @@ func TestServerReplayWindowHandlesClockTimestamps(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !w.accept(wire) {
+		if !w.accept(key, wire) {
 			t.Fatalf("packet %d rejected", i)
 		}
 		last = wire
 	}
-	if w.accept(last) {
+	if w.accept(key, last) {
 		t.Fatal("duplicate accepted")
+	}
+}
+
+func TestServerMirrorsDualStreamClient(t *testing.T) {
+	srv := startEchoServer(t)
+	c := dialEcho(t)
+	cfg, _ := NewObfsConfig("audio")
+	st, _ := NewObfsState()
+	plain := make([]byte, 2048)
+
+	reply := exchange(t, c, srv, sealLegacy(t, srv.key, []byte("hello"), cfg, st, true))
+	if !obfsPeerAcceptsDual(reply) {
+		t.Fatalf("server did not announce dual streams: % x", reply[:2])
+	}
+	st.EnableExtension()
+	if !st.EnableDual(srv.key, cfg.SSRC) {
+		t.Fatal("client could not enable dual streams")
+	}
+	videoSSRC := obfsPartnerSSRC(srv.key, cfg.SSRC)
+	var replay replayWindow
+	serverSSRCs := map[uint32]uint8{}
+	for i := 0; i < 400; i++ {
+		size := 20
+		if i%2 == 1 {
+			size = 1200
+		}
+		payload := bytes.Repeat([]byte{byte(i)}, size)
+		wire, err := obfsWrapPacket(srv.key, payload, cfg, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSSRC, wantPT := cfg.SSRC, uint8(obfsAudioPT)
+		if size > 200 {
+			wantSSRC, wantPT = videoSSRC, obfsVideoPT
+		}
+		if got := binary.BigEndian.Uint32(wire[8:12]); got != wantSSRC || wire[1]&0x7f != wantPT {
+			t.Fatalf("packet %d: ssrc %08x pt %d", i, got, wire[1]&0x7f)
+		}
+		reply := exchange(t, c, srv, wire)
+		if !replay.accept(srv.key, reply) {
+			t.Fatalf("reply %d rejected by the client replay window", i)
+		}
+		m, err := obfsUnwrapPacket(srv.key, reply, plain)
+		if err != nil || !bytes.Equal(plain[:m], payload) {
+			t.Fatalf("reply %d: %v", i, err)
+		}
+		serverSSRCs[binary.BigEndian.Uint32(reply[8:12])] = reply[1] & 0x7f
+	}
+	if len(serverSSRCs) != 2 {
+		t.Fatalf("server used %d SSRCs, want 2", len(serverSSRCs))
+	}
+	pts := map[uint8]bool{}
+	for _, pt := range serverSSRCs {
+		pts[pt] = true
+	}
+	if !pts[obfsAudioPT] || !pts[obfsVideoPT] {
+		t.Fatalf("server streams payload types %v", serverSSRCs)
+	}
+}
+
+func TestServerStaysSingleStreamForSingleStreamClient(t *testing.T) {
+	srv := startEchoServer(t)
+	c := dialEcho(t)
+	cfg, _ := NewObfsConfig("audio")
+	st, _ := NewObfsState()
+	exchange(t, c, srv, sealLegacy(t, srv.key, []byte("hello"), cfg, st, true))
+	st.EnableExtension()
+	ssrcs := map[uint32]bool{}
+	for i := 0; i < 200; i++ {
+		payload := bytes.Repeat([]byte{byte(i)}, 1+i*6)
+		wire, err := obfsWrapPacket(srv.key, payload, cfg, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply := exchange(t, c, srv, wire)
+		ssrcs[binary.BigEndian.Uint32(reply[8:12])] = true
+	}
+	if len(ssrcs) != 1 {
+		t.Fatalf("server used %d SSRCs for a single-stream client", len(ssrcs))
+	}
+}
+
+func TestServerSplitsDownloadForClientSendingOnlySmallPackets(t *testing.T) {
+	srv := startReplyServer(t, func(p []byte) []byte { return bytes.Repeat(p[:1], 1200) })
+	c := dialEcho(t)
+	cfg, _ := NewObfsConfig("audio")
+	st, _ := NewObfsState()
+	reply := exchange(t, c, srv, sealLegacy(t, srv.key, []byte("h"), cfg, st, true))
+	if !obfsPeerAcceptsDual(reply) {
+		t.Fatal("server did not announce dual streams")
+	}
+	st.EnableExtension()
+	st.EnableDual(srv.key, cfg.SSRC)
+	video := 0
+	for i := 0; i < 30; i++ {
+		wire, err := obfsWrapPacket(srv.key, []byte{byte(i)}, cfg, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.BigEndian.Uint32(wire[8:12]) != cfg.SSRC {
+			t.Fatal("small packet left the audio stream")
+		}
+		reply := exchange(t, c, srv, wire)
+		if reply[1]&0x7f == obfsVideoPT {
+			video++
+		} else if i > 0 {
+			t.Fatalf("reply %d: large packet sent as payload type %d", i, reply[1]&0x7f)
+		}
+	}
+	if video < 29 {
+		t.Fatalf("only %d large replies went to the video stream", video)
 	}
 }

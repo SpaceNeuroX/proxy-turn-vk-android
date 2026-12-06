@@ -251,7 +251,11 @@ class SettingsStore(context: Context) {
         }
 
         fun normalizeObfsMode(mode: String?): String {
-            return if (mode.equals("video", ignoreCase = true)) "video" else "audio"
+            return when {
+                mode.equals("video", ignoreCase = true) -> "video"
+                mode.equals("unified", ignoreCase = true) -> "unified"
+                else -> "audio"
+            }
         }
 
         fun normalizeConnectionMode(mode: String?): String {
@@ -267,7 +271,11 @@ class SettingsStore(context: Context) {
         fun socksListenAddress(port: Int): String = "127.0.0.1:${normalizeSocksPort(port)}"
 
         fun obfsModeDisplay(mode: String): String {
-            return if (normalizeObfsMode(mode) == "video") "Видеозвонок (H.264)" else "Аудиозвонок (OPUS)"
+            return when (normalizeObfsMode(mode)) {
+                "video" -> "Видеозвонок (H.264)"
+                "unified" -> "Голос + видео (OPUS + H.264)"
+                else -> "Аудиозвонок (OPUS)"
+            }
         }
 
         /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */

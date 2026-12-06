@@ -1218,7 +1218,7 @@ object TunnelManager {
                             }
                             val ip = fields["IP"].orEmpty()
                             val dnsCsv = fields["DNS"].orEmpty()
-                            val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
+                            val mtu = fields["MTU"]?.toIntOrNull() ?: 1280
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
                                 failConnectionPipeline(ConnectionStep.RAW)
