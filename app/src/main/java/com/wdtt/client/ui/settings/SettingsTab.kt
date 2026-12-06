@@ -1833,28 +1833,6 @@ fun SettingsTabContent(
                             }
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-
-                        // Копия отчета
-                        OutlinedButton(
-                            onClick = {
-                                val reportText = """
-                                    Приложение: qWDTT
-                                    Версия: $currentVersion
-                                    Android API: ${Build.VERSION.SDK_INT}
-                                    Архитектура (ABI): ${Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"}
-                                    Устройство: ${Build.MANUFACTURER} ${Build.MODEL}
-                                """.trimIndent()
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("qWDTT Report", reportText))
-                                Toast.makeText(context, "Отчёт о системе скопирован!", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text("Скопировать системный отчёт")
-                        }
-
                         Spacer(Modifier.height(32.dp))
                     }
                     }
