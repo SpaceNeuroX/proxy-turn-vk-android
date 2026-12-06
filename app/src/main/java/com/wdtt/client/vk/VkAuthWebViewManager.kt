@@ -945,6 +945,12 @@ object VkAuthWebViewManager {
         cm.flush()
     }
 
+    fun logout() {
+        clearVkAuthCookies()
+        android.webkit.WebStorage.getInstance().deleteAllData()
+        VkCallLiveness.resetToken()
+    }
+
     fun authLoadHeaders(): Map<String, String> = mapOf(
         "Accept-Language" to "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
     )

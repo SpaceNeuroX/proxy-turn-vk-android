@@ -81,6 +81,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wdtt.client.VkAuthWebViewManager
+import com.wdtt.client.VkAccount
+import com.wdtt.client.VkAccountInfo
 import com.wdtt.client.ManlCaptchaWebViewManager
 import kotlin.math.roundToInt
 import android.content.ClipData
@@ -240,6 +242,10 @@ fun SettingsTabContent(
     var vkAccountAuth by rememberSaveable { mutableStateOf(false) }
     var vkAuthBusy by remember { mutableStateOf(false) }
     var vkLoggedIn by remember { mutableStateOf(false) }
+    var vkAccount by remember { mutableStateOf<VkAccount?>(null) }
+    LaunchedEffect(vkLoggedIn, vkAccountAuth) {
+        vkAccount = if (vkLoggedIn && vkAccountAuth) VkAccountInfo.current(context) else null
+    }
     // Режим включает и окно «VK отключил анонимный вход» (MainActivity, хеши).
     LaunchedEffect(Unit) {
         // В режиме VK Teams вход в аккаунт не участвует, даже если был включён.
@@ -2463,78 +2469,72 @@ fun SettingsTabContent(
                 }
 
                 if (vkAccountAuth) {
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                vkAuthBusy = true
-                                try {
-                                    val result = VkAuthWebViewManager.loginOnly(context)
-                                    result.onSuccess {
-                                        vkLoggedIn = true
-                                        Toast.makeText(
-                                            context,
-                                            "Вход в VK выполнен",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }.onFailure {
-                                        vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
-                                        Toast.makeText(
-                                            context,
-                                            "VK: ${it.message ?: "ошибка"}",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    }
-                                } finally {
-                                    vkAuthBusy = false
-                                }
-                            }
-                        },
-                        enabled = !tunnelRunning && !vkAuthBusy,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(if (vkAuthBusy) "Ожидание входа VK..." else "Войти в VK")
-                    }
                     if (vkLoggedIn) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 8.dp, bottom = 4.dp),
+                                .padding(top = 4.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
                                 Icons.Default.CheckCircle,
                                 contentDescription = null,
                                 tint = Color(0xFF43A047),
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
-                            Text(
-                                "Вход в VK выполнен",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF43A047),
-                                fontWeight = FontWeight.Medium
-                            )
+                            val account = vkAccount
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    account?.name?.ifBlank { null } ?: "Вход в VK выполнен",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    if (account != null) "id${account.id}" else "Не удалось узнать имя аккаунта",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                VkAuthWebViewManager.logout()
+                                vkAccount = null
+                                vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
+                                Toast.makeText(context, "Вы вышли из аккаунта VK", Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = !tunnelRunning && !vkAuthBusy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Выйти из аккаунта VK")
                         }
                     } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    vkAuthBusy = true
+                                    try {
+                                        val result = VkAuthWebViewManager.loginOnly(context)
+                                        result.onSuccess {
+                                            vkLoggedIn = true
+                                        }.onFailure {
+                                            vkLoggedIn = VkAuthWebViewManager.hasVkSessionCookie()
+                                            Toast.makeText(
+                                                context,
+                                                "VK: ${it.message ?: "ошибка"}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    } finally {
+                                        vkAuthBusy = false
+                                    }
+                                }
+                            },
+                            enabled = !tunnelRunning && !vkAuthBusy,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(
-                                Icons.Default.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                "Вход в VK не выполнен",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.tertiary,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Text(if (vkAuthBusy) "Ожидание входа VK..." else "Войти в VK")
                         }
                     }
                 }
