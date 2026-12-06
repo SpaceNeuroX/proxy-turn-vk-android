@@ -191,23 +191,6 @@ class ServersStore(context: Context) {
         }
     }
 
-    suspend fun reorderServers(newOrder: List<String>) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            val actualIdsRaw = prefs[idsKey()] ?: ""
-            val actualIds = actualIdsRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-
-            val subsetIndices = actualIds.mapIndexedNotNull { index, id -> if (newOrder.contains(id)) index else null }.sorted()
-            if (subsetIndices.size == newOrder.size) {
-                for (i in subsetIndices.indices) {
-                    actualIds[subsetIndices[i]] = newOrder[i]
-                }
-                prefs[idsKey()] = actualIds.joinToString(",")
-            } else if (actualIds.isEmpty() || newOrder.containsAll(actualIds)) {
-                prefs[idsKey()] = newOrder.joinToString(",")
-            }
-        }
-    }
-
     /**
      * Одноразовая миграция старого одиночного набора "deploy*" полей из
      * SettingsStore в первый ManagedServer — только если список серверов

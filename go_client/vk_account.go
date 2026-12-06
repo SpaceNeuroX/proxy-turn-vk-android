@@ -146,7 +146,7 @@ func loadVkCredsFile(path string) error {
 	for link, payload := range file.Hashes {
 		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
 	}
-	log.Printf("[VK Auth] Loaded %d account TURN credential set(s) from file", len(file.Hashes))
+	log.Printf("[VK Auth] Из файла загружены TURN-креды аккаунта: %d", len(file.Hashes))
 	return nil
 }
 
@@ -165,16 +165,16 @@ func handleTurnCredsStdinLine(line string) {
 	link := strings.TrimSpace(parts[0])
 	payloadRaw, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
-		log.Printf("[VK Auth] TURN_CREDS decode error: %v", err)
+		log.Printf("[VK Auth] TURN_CREDS: ошибка декодирования: %v", err)
 		return
 	}
 	var payload turnCredsPayload
 	if err := json.Unmarshal(payloadRaw, &payload); err != nil {
-		log.Printf("[VK Auth] TURN_CREDS JSON error: %v", err)
+		log.Printf("[VK Auth] TURN_CREDS: ошибка JSON: %v", err)
 		return
 	}
 	if payload.User == "" || payload.Pass == "" || len(payload.URLs) == 0 {
-		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
+		log.Printf("[VK Auth] TURN_CREDS отброшены: пустые поля для ссылки %s", link)
 		return
 	}
 		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
@@ -182,7 +182,7 @@ func handleTurnCredsStdinLine(line string) {
 		payload.URLs = cloneStringSlice(normalized)
 		drainTurnCredsResult()
 		TurnCredsResultChan <- payload
-	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
+	log.Printf("[VK Auth] TURN-креды аккаунта для ссылки %s: TURN %s", link, strings.Join(payload.URLs, ", "))
 }
 
 func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
@@ -193,7 +193,7 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 
 	drainTurnCredsResult()
 	fmt.Printf("VK_AUTH_REQUIRED|%s\n", link)
-	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s...)", streamID, shortLink(link))
+	log.Printf("[STREAM %d] [VK Auth] Жду TURN-креды аккаунта (ссылка %s…)", streamID, shortLink(link))
 
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -222,7 +222,7 @@ func shortLink(link string) string {
 
 func fetchAccountVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
 	if u, p, urls, ok := getInjectedTurnCreds(link); ok {
-		log.Printf("[STREAM %d] [VK Auth] Using injected account creds (urls=%d)", streamID, len(urls))
+		log.Printf("[STREAM %d] [VK Auth] Креды аккаунта: TURN %s", streamID, strings.Join(urls, ", "))
 		return u, p, urls, nil
 	}
 	return requestAccountTurnCreds(ctx, link, streamID)

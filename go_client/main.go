@@ -160,7 +160,7 @@ func main() {
 				result := strings.TrimPrefix(line, "CAPTCHA_RESULT|")
 				drainCaptchaResult()
 				CaptchaResultChan <- result
-				log.Printf("[КАПЧА] Результат от Kotlin записан в канал")
+				log.Printf("[КАПЧА] Ответ из приложения получен")
 			case strings.HasPrefix(line, "TURN_CREDS|"):
 				handleTurnCredsStdinLine(line)
 			}
@@ -235,16 +235,16 @@ func main() {
 		if len(hashes) == 0 {
 			log.Fatal("[CHECK] Нужен -vk со списком хешей")
 		}
-		log.Printf("[КЛИЕНТ] VK auth mode: %s (hash-check)", activeVkAuthMode)
+		log.Printf("[КЛИЕНТ] Вход VK: %s (проверка ссылок)", activeVkAuthMode)
 		if activeVkAuthMode == "anonymous" {
 			log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
 		}
-		log.Printf("[КЛИЕНТ] Captcha mode: %s", activeCaptchaMode)
+		log.Printf("[КЛИЕНТ] Режим капчи: %s", activeCaptchaMode)
 		runHashChecks(ctx, hashes)
 		return
 	}
 
-	log.Printf("[КЛИЕНТ] VK auth mode: %s", activeVkAuthMode)
+	log.Printf("[КЛИЕНТ] Вход VK: %s", activeVkAuthMode)
 	if activeVkAuthMode == "anonymous" {
 		log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
 	}
@@ -281,7 +281,7 @@ func main() {
 	if getVkAuthMode() == "account" {
 		requested := *numW
 		*numW, groupSize = accountWorkerPlan(requested, *accountPerHash, len(hashes))
-		log.Printf("[КЛИЕНТ] Аккаунт VK: %d потоков на ссылку × %d ссылок (запрошено %d, запущу %d)", groupSize, len(hashes), requested, *numW)
+		log.Printf("[КЛИЕНТ] Аккаунт VK: %d потоков на ссылку × %d ссылок (запрошено %d, запускаю %d)", groupSize, len(hashes), requested, *numW)
 	} else {
 		if *numW < workersPerGroup {
 			*numW = workersPerGroup
@@ -399,11 +399,9 @@ func main() {
 	}
 
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
-	log.Printf("[КЛИЕНТ] VK Creds: 2 stable app_id с циклическим fallback")
-	log.Printf("[КЛИЕНТ] TLS: Chrome 146 fingerprint")
 	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, groupSize)
 	log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
-	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, *peerAddr)
+	log.Printf("[КЛИЕНТ] Слушаю %s, сервер %s", *listen, *peerAddr)
 	log.Printf("[КЛИЕНТ] TURN-транспорт: %s", strings.ToUpper(tp.Transport))
 	if len(tp.Hosts) > 0 {
 		log.Printf("[КЛИЕНТ] Свои TURN-адреса: %s", strings.Join(tp.Hosts, ", "))
@@ -416,9 +414,9 @@ func main() {
 		}
 	}
 	log.Printf("[КЛИЕНТ] WRAP: %s", wrapStatus)
-	log.Printf("[WRAP] Ключ выведен из пароля, режим RTP AEAD активен")
+	log.Printf("[WRAP] RTP AEAD, ключ из пароля профиля")
 	log.Printf("[КЛИЕНТ] Device ID: %s", *deviceID)
-	log.Printf("[КЛИЕНТ] Captcha: %s", captchaStatus)
+	log.Printf("[КЛИЕНТ] Капча: %s", captchaStatus)
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
 	stats := NewStats()

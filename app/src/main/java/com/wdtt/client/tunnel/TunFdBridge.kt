@@ -34,7 +34,6 @@ private fun diag(message: String, isError: Boolean = false) {
  * другу дескрипторы.
  */
 object TunFdBridge {
-    private const val TAG = "TunFdBridge"
     private const val CONNECT_RETRY_DELAY_MS = 200L
     private const val MAX_ATTEMPTS = 25 // 25 × 200мс = 5с общего окна ожидания
 

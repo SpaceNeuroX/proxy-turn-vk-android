@@ -68,52 +68,6 @@ func passwordEntryHasDevice(entry *PasswordEntry, deviceID string) bool {
 	return false
 }
 
-func deviceOwnerIDLocked(deviceID string) (string, bool) {
-	dev := db.Devices[deviceID]
-	if dev == nil {
-		return "", true
-	}
-	owners := make(map[string]struct{}, 2)
-	if dev.OwnerID != "" {
-		owners[dev.OwnerID] = struct{}{}
-	}
-	if dev.RawOwnerID != "" {
-		owners[dev.RawOwnerID] = struct{}{}
-	}
-	for password, entry := range db.Passwords {
-		if passwordEntryHasDevice(entry, deviceID) {
-			owners[wrapKeyID(password)] = struct{}{}
-		}
-	}
-	if len(owners) > 1 {
-		return "", false
-	}
-	for ownerID := range owners {
-		return ownerID, true
-	}
-	return "", true
-}
-
-func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *PasswordEntry) bool {
-	dev := db.Devices[deviceID]
-	if dev == nil {
-		return true
-	}
-	ownerID, consistent := deviceOwnerIDLocked(deviceID)
-	if !consistent {
-		return false
-	}
-	requestedOwnerID := wrapKeyID(password)
-	if ownerID != "" {
-		return ownerID == requestedOwnerID
-	}
-	if !isMain && !passwordEntryHasDevice(entry, deviceID) {
-		return false
-	}
-	dev.OwnerID = requestedOwnerID
-	return true
-}
-
 func setDeviceOwner(dev *ClientDevice, password string) {
 	if dev != nil {
 		dev.OwnerID = wrapKeyID(password)
@@ -148,84 +102,6 @@ func generatedOwnerEntryLocked(dev *ClientDevice, deviceID string) *PasswordEntr
 		dev.OwnerID = wrapKeyID(ownerPassword)
 	}
 	return ownerEntry
-}
-
-func entryDeviceIDs(entry *PasswordEntry) []string {
-	if entry == nil {
-		return nil
-	}
-	ids := append([]string(nil), entry.DeviceIDs...)
-	if len(ids) == 0 && entry.DeviceID != "" && entry.DeviceID != "multi" {
-		ids = append(ids, entry.DeviceID)
-	}
-	return ids
-}
-
-func removeEntryDeviceBinding(entry *PasswordEntry, deviceID string) {
-	ids := entryDeviceIDs(entry)
-	filtered := ids[:0]
-	for _, id := range ids {
-		if id != deviceID {
-			filtered = append(filtered, id)
-		}
-	}
-	entry.DeviceIDs = filtered
-	switch len(filtered) {
-	case 0:
-		entry.DeviceID = ""
-	case 1:
-		entry.DeviceID = filtered[0]
-	default:
-		entry.DeviceID = "multi"
-	}
-}
-
-func reconcileDeviceOwnershipLocked() {
-	claims := make(map[string]map[string]struct{})
-	for password, entry := range db.Passwords {
-		ownerID := wrapKeyID(password)
-		for _, deviceID := range entryDeviceIDs(entry) {
-			if claims[deviceID] == nil {
-				claims[deviceID] = make(map[string]struct{})
-			}
-			claims[deviceID][ownerID] = struct{}{}
-		}
-	}
-	for deviceID, owners := range claims {
-		dev := db.Devices[deviceID]
-		if dev == nil {
-			for password, entry := range db.Passwords {
-				if _, claimed := owners[wrapKeyID(password)]; claimed {
-					removeEntryDeviceBinding(entry, deviceID)
-				}
-			}
-			continue
-		}
-		knownOwner := dev.OwnerID
-		if knownOwner == "" {
-			knownOwner = dev.RawOwnerID
-		}
-		if knownOwner == "" && len(owners) == 1 {
-			for ownerID := range owners {
-				knownOwner = ownerID
-			}
-			dev.OwnerID = knownOwner
-		}
-		if knownOwner == "" || len(owners) > 1 {
-			for _, entry := range db.Passwords {
-				removeEntryDeviceBinding(entry, deviceID)
-			}
-			delete(db.Devices, deviceID)
-			log.Printf("[SECURITY] Удалена неоднозначная привязка устройства %s", deviceID)
-			continue
-		}
-		dev.OwnerID = knownOwner
-		for password, entry := range db.Passwords {
-			if passwordEntryHasDevice(entry, deviceID) && wrapKeyID(password) != knownOwner {
-				removeEntryDeviceBinding(entry, deviceID)
-			}
-		}
-	}
 }
 
 func (entry *PasswordEntry) canConnectAndBind(deviceID string) bool {

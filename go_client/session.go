@@ -266,7 +266,7 @@ func RunSession(
 			cfg:        obfsCfg,
 			writeState: obfsWriteState,
 		}
-		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS, только RTP-obfs AEAD ✓", sessionID)
+		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS: RTP-obfs до %s через %s", sessionID, peer, turnAddr)
 	} else {
 		// ─── Классический режим: DTLS поверх RTP-obfs (обратная совместимость) ───
 		pipeA, pipeB := connutil.AsyncPacketPipe()
@@ -310,12 +310,12 @@ func RunSession(
 				payload := buf[:n]
 				if useWrap {
 					if !obfsIsRTPPacket(payload) {
-						log.Printf("[СЕССИЯ #%d] OBFS unwrap: unexpected packet (n=%d)", sessionID, n)
+						log.Printf("[СЕССИЯ #%d] OBFS: пакет не распознан (%d байт)", sessionID, n)
 						continue
 					}
 					m, wrapErr := obfsUnwrapPacket(tp.WrapKey, payload, plain)
 					if wrapErr != nil {
-						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
+						log.Printf("[СЕССИЯ #%d] OBFS: не расшифровался пакет (%d байт): %v", sessionID, n, wrapErr)
 						continue
 					}
 					if !replay.accept(payload) {
@@ -324,7 +324,7 @@ func RunSession(
 					payload = plain[:m]
 				}
 				if atomic.CompareAndSwapUint32(&firstWrapUp, 0, 1) {
-					log.Printf("[СЕССИЯ #%d] [ДЕБАГ] Успешно расшифрован/получен ПЕРВЫЙ пакет от TURN Relay (%d байт)", sessionID, len(payload))
+					log.Printf("[СЕССИЯ #%d] Первый пакет от relay %s (%d байт)", sessionID, relay.LocalAddr(), len(payload))
 				}
 				if _, writeErr := pipeA.WriteTo(payload, peer); writeErr != nil {
 					return
@@ -347,14 +347,14 @@ func RunSession(
 					if dtlsObfsCfg != nil && obfsWriteState != nil {
 						wrapped, wrapErr := obfsWrapPacket(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState)
 						if wrapErr != nil {
-							log.Printf("[СЕССИЯ #%d] OBFS wrap: %v", sessionID, wrapErr)
+							log.Printf("[СЕССИЯ #%d] OBFS: ошибка упаковки: %v", sessionID, wrapErr)
 							return
 						}
 						out = wrapped
 					}
 				}
 				if atomic.CompareAndSwapUint32(&firstWrapDown, 0, 1) {
-					log.Printf("[СЕССИЯ #%d] [ДЕБАГ] Успешно зашифрован/отправлен ПЕРВЫЙ пакет на TURN Relay (%d байт)", sessionID, len(out))
+					log.Printf("[СЕССИЯ #%d] Первый пакет в relay %s (%d байт)", sessionID, relay.LocalAddr(), len(out))
 				}
 				if _, writeErr := relay.WriteTo(out, peer); writeErr != nil {
 					return
@@ -393,7 +393,7 @@ func RunSession(
 		}
 
 		hctx, hcancel := context.WithTimeout(sessCtx, dtlsHandshakeTimeout)
-		log.Printf("[ВОРКЕР #%d] [DTLS] Рукопожатие (Handshake)...", sessionID)
+		log.Printf("[ВОРКЕР #%d] [DTLS] Рукопожатие с %s через %s", sessionID, peer, turnAddr)
 		err = dtlsConn.HandshakeContext(hctx)
 		hcancel()
 		<-handshakeSem // RELEASE SEMAPHORE IMMEDIATELY AFTER HANDSHAKE
@@ -408,7 +408,7 @@ func RunSession(
 			}
 			return false, fmt.Errorf("DTLS хендшейк: %w", err)
 		}
-		log.Printf("[ВОРКЕР #%d] [DTLS] Соединение установлено ✓", sessionID)
+		log.Printf("[ВОРКЕР #%d] [DTLS] Соединение с %s установлено", sessionID, peer)
 		activeConn = dtlsConn
 	}
 	defer activeConn.Close()
@@ -430,13 +430,13 @@ func RunSession(
 			select {
 			case configCh <- conf:
 				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг получен (ip=%s)", sessionID, ip)
+				log.Printf("[ВОРКЕР #%d] RAW-конфиг получен, IP туннеля %s", sessionID, ip)
 			default:
 				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
+				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже получен другим воркером", sessionID)
 			}
 		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
+			log.Printf("[ВОРКЕР #%d] Сервер пока не выдал IP туннеля, повторю позже", sessionID)
 		}
 	} else if getConfig && configCh != nil {
 		conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)
@@ -453,10 +453,10 @@ func RunSession(
 				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
 			default:
 				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
+				log.Printf("[ВОРКЕР #%d] Конфиг уже получен другим воркером", sessionID)
 			}
 		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
+			log.Printf("[ВОРКЕР #%d] Сервер пока не выдал WireGuard-конфиг, повторю позже", sessionID)
 		}
 	} else {
 		if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
@@ -464,7 +464,7 @@ func RunSession(
 		}
 	}
 
-	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
+	log.Printf("[ВОРКЕР #%d] [READY] Поток работает: TURN %s (relay %s) → сервер %s", sessionID, turnAddr, relay.LocalAddr(), peer)
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
@@ -524,7 +524,7 @@ func RunSession(
 			case now := <-t.C:
 				st := planner.step(now, lowPowerMode.Load())
 				if st.dead {
-					log.Printf("[ВОРКЕР #%d] Сервер не отвечает %d с — поток мёртв, переподключаем", sessionID, int(st.silent.Seconds()))
+					log.Printf("[ВОРКЕР #%d] Сервер %s молчит %d с, переподключаю поток", sessionID, peer, int(st.silent.Seconds()))
 					select {
 					case sessionErrCh <- fmt.Errorf("поток не отвечает %d с", int(st.silent.Seconds())):
 					default:
@@ -600,12 +600,12 @@ func RunSession(
 			// диспетчером выше (см. readLoop в dispatcher.go).
 			_ = activeConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 			if atomic.CompareAndSwapUint32(&firstWireWrite, 0, 1) {
-				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Отправлен ПЕРВЫЙ пакет в соединение (%d байт)", sessionID, len(pkt))
+				log.Printf("[ВОРКЕР #%d] Первый пакет к серверу (%d байт)", sessionID, len(pkt))
 			}
 			_, writeErr := activeConn.Write(pkt)
 			putPktBuf(pkt)
 			if writeErr != nil {
-				log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
+				log.Printf("[ВОРКЕР #%d] Ошибка записи: %v", sessionID, writeErr)
 				select {
 				case sessionErrCh <- fmt.Errorf("transport writer: %w", writeErr):
 				default:
@@ -630,7 +630,7 @@ func RunSession(
 				if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
 					continue
 				}
-				log.Printf("[ВОРКЕР #%d] Ошибка Reader: %v", sessionID, readErr)
+				log.Printf("[ВОРКЕР #%d] Ошибка чтения: %v", sessionID, readErr)
 				select {
 				case sessionErrCh <- fmt.Errorf("transport reader: %w", readErr):
 				default:
@@ -646,7 +646,7 @@ func RunSession(
 			liveness.noteRx(time.Now())
 
 			if atomic.CompareAndSwapUint32(&firstWireRead, 0, 1) {
-				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)
+				log.Printf("[ВОРКЕР #%d] Первый пакет от сервера (%d байт)", sessionID, n)
 			}
 
 			pkt := getPktBuf(n)

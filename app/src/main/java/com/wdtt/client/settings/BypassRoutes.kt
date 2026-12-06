@@ -454,44 +454,6 @@ object BypassRoutes {
         return out
     }
 
-    private fun mergeCidrs(list: List<Ipv4Cidr>): List<Ipv4Cidr> {
-        if (list.isEmpty()) return emptyList()
-        val sorted = list.map { it.networkCidr() }.distinct().sortedWith(
-            compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network }
-        )
-        // Collapse: remove ranges fully contained in a broader one.
-        val kept = mutableListOf<Ipv4Cidr>()
-        for (c in sorted.sortedBy { it.prefixLen }) {
-            if (kept.any { it.contains(c) }) continue
-            kept.removeAll { c.contains(it) }
-            kept.add(c)
-        }
-        // Try pairwise merge of siblings.
-        var changed = true
-        var cur = kept.sortedWith(compareBy({ it.network }, { it.prefixLen })).toMutableList()
-        while (changed) {
-            changed = false
-            val next = mutableListOf<Ipv4Cidr>()
-            var i = 0
-            while (i < cur.size) {
-                if (i + 1 < cur.size) {
-                    val a = cur[i]
-                    val b = cur[i + 1]
-                    val merged = a.tryMerge(b)
-                    if (merged != null) {
-                        next.add(merged)
-                        i += 2
-                        changed = true
-                        continue
-                    }
-                }
-                next.add(cur[i])
-                i++
-            }
-            cur = next
-        }
-        return cur.sortedWith(compareBy({ it.network }, { it.prefixLen }))
-    }
 }
 
 /** IPv4 CIDR as network address (host bits zeroed) + prefix length. */
@@ -542,16 +504,6 @@ data class Ipv4Cidr(val network: Long, val prefixLen: Int) {
         val left = Ipv4Cidr(network, prefixLen + 1)
         val right = Ipv4Cidr(network or bit, prefixLen + 1)
         return left to right
-    }
-
-    fun tryMerge(other: Ipv4Cidr): Ipv4Cidr? {
-        if (prefixLen != other.prefixLen || prefixLen == 0) return null
-        val parentLen = prefixLen - 1
-        val parentMask = if (parentLen == 0) 0L else (-1L shl (32 - parentLen)) and 0xFFFF_FFFFL
-        if ((network and parentMask) != (other.network and parentMask)) return null
-        val bit = 1L shl (31 - parentLen)
-        if ((network xor other.network) != bit) return null
-        return Ipv4Cidr(network and parentMask, parentLen)
     }
 
     override fun toString(): String {
