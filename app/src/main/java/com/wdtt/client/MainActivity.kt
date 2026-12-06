@@ -226,8 +226,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAndRequestBattery() {
+        val prompts = getSharedPreferences("prompts", MODE_PRIVATE)
+        if (prompts.getBoolean("battery_asked", false)) return
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            prompts.edit().putBoolean("battery_asked", true).apply()
             try {
                 val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:$packageName")
