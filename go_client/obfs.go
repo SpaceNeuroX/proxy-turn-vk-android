@@ -9,11 +9,6 @@
 // The RTP header fields (SSRC + SeqNum + Timestamp) form the 12-byte AEAD
 // nonce, so no separate nonce prefix is needed. The 12-byte header is the
 // AEAD's associated data.
-//
-// Unwrap still recognizes a 24-byte (base + RFC 8285 one-byte-header
-// extension) variant on receive by checking the X bit — that longer format
-// existed briefly and some deployed servers may still send it — but this
-// client always WRITES the plain 12-byte form.
 
 package main
 
@@ -25,20 +20,27 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
 var aeadCache sync.Map
 
-const replayWindowSpan = uint64(4096 * 961)
-const replayWindowMaxEntries = 8192
+const (
+	replayWindowPackets    = uint64(4096)
+	replayWindowMaxEntries = 8192
+	extOfferPackets        = 10
+	extTimestampLimit      = uint32(1 << 31)
+)
+
+var errObfsRekey = errors.New("obfs: RTP timestamp exhausted, reconnect required")
 
 type replayWindow struct {
 	mu          sync.Mutex
 	seen        map[[12]byte]uint64
 	ssrc        uint32
-	highestTime uint64
+	highest     uint64
 	initialized bool
 }
 
@@ -55,7 +57,7 @@ func (w *replayWindow) accept(wire []byte) bool {
 	defer w.mu.Unlock()
 	if !w.initialized {
 		w.ssrc = ssrc
-		w.highestTime = uint64(ts)
+		w.highest = 1<<32 | uint64(seq)
 		w.seen = make(map[[12]byte]uint64, 4096)
 		w.initialized = true
 	} else if w.ssrc != ssrc {
@@ -64,23 +66,22 @@ func (w *replayWindow) accept(wire []byte) bool {
 	if _, exists := w.seen[nonce]; exists {
 		return false
 	}
-	base := w.highestTime &^ uint64(0xffffffff)
-	extended := base | uint64(ts)
-	if extended+(1<<31) < w.highestTime {
-		extended += 1 << 32
-	} else if extended > w.highestTime+(1<<31) && extended >= 1<<32 {
-		extended -= 1 << 32
+	index := w.highest&^0xffff | uint64(seq)
+	if index+(1<<15) < w.highest {
+		index += 1 << 16
+	} else if index > w.highest+(1<<15) {
+		index -= 1 << 16
 	}
-	if extended+replayWindowSpan < w.highestTime {
+	if index+replayWindowPackets < w.highest {
 		return false
 	}
-	if extended > w.highestTime {
-		w.highestTime = extended
+	if index > w.highest {
+		w.highest = index
 	}
 	if len(w.seen) >= replayWindowMaxEntries {
-		cutoff := w.highestTime - min(w.highestTime, replayWindowSpan)
-		for value, packetTime := range w.seen {
-			if packetTime < cutoff {
+		cutoff := w.highest - replayWindowPackets
+		for value, packetIndex := range w.seen {
+			if packetIndex < cutoff {
 				delete(w.seen, value)
 			}
 		}
@@ -88,7 +89,7 @@ func (w *replayWindow) accept(wire []byte) bool {
 			return false
 		}
 	}
-	w.seen[nonce] = extended
+	w.seen[nonce] = index
 	return true
 }
 
@@ -148,25 +149,116 @@ func normalizeObfsMode(mode string) string {
 
 // ─── Per-direction state (sequence + timestamp counters) ───
 
-// ObfsState tracks monotonically increasing RTP sequence number and timestamp using a 48-bit packet counter.
 type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
+	mu       sync.Mutex
+	initSeq  uint16
+	initTs   uint32
+	count    uint64
+	offer    int
+	ext      bool
+	extBase  uint32
+	extStart time.Time
+	extLast  int64
+	lastTs   uint32
+	twcc     uint16
 }
 
-// NewObfsState creates a state with random initial seq/ts and count=0.
 func NewObfsState() (*ObfsState, error) {
-	var buf [6]byte
+	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return nil, err
 	}
+	initTs := binary.BigEndian.Uint32(buf[2:6])
 	return &ObfsState{
 		initSeq: binary.BigEndian.Uint16(buf[0:2]),
-		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
+		initTs:  initTs,
+		lastTs:  initTs,
+		twcc:    binary.BigEndian.Uint16(buf[6:8]),
 	}, nil
+}
+
+func (s *ObfsState) OfferExtension() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.ext {
+		s.offer = extOfferPackets
+	}
+}
+
+func (s *ObfsState) EnableExtension() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ext {
+		return
+	}
+	s.ext = true
+	s.offer = 0
+	s.extBase = s.lastTs + 1
+	s.extStart = time.Now()
+	s.extLast = -1
+}
+
+func (s *ObfsState) ExtensionEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ext
+}
+
+type rtpFields struct {
+	seq    uint16
+	ts     uint32
+	marker bool
+	ext    bool
+	abs    uint32
+	twcc   uint16
+}
+
+func (s *ObfsState) next(payloadType uint8) (rtpFields, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.count
+	s.count++
+	f := rtpFields{seq: s.initSeq + uint16(c)}
+	if !s.ext {
+		f.ts = s.initTs + uint32(c)*960 + uint32(c>>16)
+		s.lastTs = f.ts
+		if s.offer > 0 {
+			s.offer--
+			f.marker = true
+		}
+		return f, nil
+	}
+	progress := int64(rtpTicks(time.Since(s.extStart), payloadType))
+	if progress <= s.extLast {
+		progress = s.extLast + 1
+	}
+	if progress >= int64(extTimestampLimit) {
+		return f, errObfsRekey
+	}
+	s.extLast = progress
+	ts := s.extBase + uint32(progress)
+	s.lastTs = ts
+	f.ts = ts
+	f.ext = true
+	f.abs = absSendTime(time.Now())
+	f.twcc = s.twcc
+	s.twcc++
+	return f, nil
+}
+
+func rtpTicks(elapsed time.Duration, payloadType uint8) uint64 {
+	rate := uint64(48000)
+	if payloadType == 96 {
+		rate = 90000
+	}
+	secs := uint64(elapsed / time.Second)
+	nanos := uint64(elapsed % time.Second)
+	return secs*rate + nanos*rate/uint64(time.Second)
+}
+
+func absSendTime(t time.Time) uint32 {
+	frac := uint64(t.Nanosecond()) << 18 / uint64(time.Second)
+	return uint32(uint64(t.Unix())<<18|frac) & 0xffffff
 }
 
 // ─── Nonce derivation ───
@@ -194,12 +286,44 @@ const (
 	rtpHeaderLenLegacy = 12
 )
 
+func putRTPHeader(out []byte, f rtpFields, cfg *ObfsConfig) int {
+	out[0] = 0x80 | 0x20
+	out[1] = cfg.PayloadType & 0x7F
+	if f.marker {
+		out[1] |= 0x80
+	}
+	binary.BigEndian.PutUint16(out[2:4], f.seq)
+	binary.BigEndian.PutUint32(out[4:8], f.ts)
+	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	if !f.ext {
+		return rtpHeaderLenLegacy
+	}
+	out[0] |= 0x10
+	out[12], out[13], out[14], out[15] = 0xbe, 0xde, 0x00, 0x02
+	out[16] = 0x32
+	out[17], out[18], out[19] = byte(f.abs>>16), byte(f.abs>>8), byte(f.abs)
+	out[20] = 0x51
+	binary.BigEndian.PutUint16(out[21:23], f.twcc)
+	out[23] = 0
+	return rtpHeaderLenFull
+}
+
+func rtpHeaderLength(wire []byte) (int, error) {
+	if wire[0]&0x10 == 0 {
+		return rtpHeaderLenLegacy, nil
+	}
+	if len(wire) < rtpHeaderLenLegacy+4 {
+		return 0, errors.New("obfs: packet too short for declared extension")
+	}
+	return rtpHeaderLenLegacy + 4 + 4*int(binary.BigEndian.Uint16(wire[14:16])), nil
+}
+
+func obfsHasExtension(wire []byte) bool {
+	return len(wire) > 0 && wire[0]&0x10 != 0
+}
+
 // ─── Wrap (encrypt + add RTP header) ───
 
-// obfsWrapPacket wraps a plaintext payload into an RTP-like packet with authenticated encryption.
-// The output looks like:
-//
-//	[V=2,P=1,X=0,CC=0 | PT | SeqNum | Timestamp | SSRC | encrypted_payload | padding | padLen]
 func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
 	if len(key) != wrapKeyLen {
 		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
@@ -208,18 +332,12 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 		return nil, errors.New("obfs: empty payload")
 	}
 
-	state.mu.Lock()
-	c := state.count
-	state.count++
-	state.mu.Unlock()
+	f, err := state.next(cfg.PayloadType)
+	if err != nil {
+		return nil, err
+	}
+	nonce := obfsBuildNonce(cfg.SSRC, f.seq, f.ts)
 
-	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
-
-	// Build nonce from RTP fields
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
-
-	// Determine padding
 	padRand := 0
 	if cfg.PaddingMax > 0 {
 		var rndBuf [1]byte
@@ -228,21 +346,15 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 		}
 		padRand = int(rndBuf[0]) % cfg.PaddingMax
 	}
-	padTotal := padRand + 1 // +1 for the length byte itself
+	padTotal := padRand + 1
 
 	headerLen := rtpHeaderLenLegacy
-
-	// Allocate output: header + payload + AEAD tag + padTotal
+	if f.ext {
+		headerLen = rtpHeaderLenFull
+	}
 	outLen := headerLen + len(payload) + chacha20poly1305.Overhead + padTotal
 	out := make([]byte, outLen)
-
-	// RTP Header (12 bytes, no extension).
-	// Byte 0 bit layout: V(2) P(1) X(1) CC(4) — masks 0xC0/0x20/0x10/0x0F.
-	out[0] = 0x80 | 0x20 // V=2, P=1 (padding present), X=0 (no extension)
-	out[1] = cfg.PayloadType & 0x7F
-	binary.BigEndian.PutUint16(out[2:4], seq)
-	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	putRTPHeader(out, f, cfg)
 
 	aead, err := getAEAD(key)
 	if err != nil {
@@ -250,7 +362,6 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 	}
 	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
 
-	// Random padding bytes
 	padStart := headerLen + len(sealed)
 	if padRand > 0 {
 		if _, err := rand.Read(out[padStart : padStart+padRand]); err != nil {
@@ -258,7 +369,6 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 		}
 	}
 
-	// Last byte = total padding count (RFC 3550 §5.1)
 	out[outLen-1] = byte(padTotal)
 
 	return out, nil
@@ -272,34 +382,26 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if len(key) != wrapKeyLen {
 		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
 	}
-	if len(wire) < rtpHeaderLenLegacy+1 { // minimum: bare 12-byte header + at least 1 byte
+	if len(wire) < rtpHeaderLenLegacy+1 {
 		return 0, errors.New("obfs: packet too short")
 	}
 
-	// Validate RTP version
 	if (wire[0] >> 6) != 2 {
 		return 0, errors.New("obfs: not RTP v2")
 	}
 
-	// Header length is determined by the X bit (extension present) of the
-	// INCOMING packet, not by our own LegacyHeader config — this lets a
-	// single client transparently talk to both old (12-byte, no extension)
-	// and new (24-byte, with extension) servers without needing to know in
-	// advance which one it's receiving from.
-	headerLen := rtpHeaderLenLegacy
-	if wire[0]&0x10 != 0 { // X bit
-		headerLen = rtpHeaderLenFull
+	headerLen, err := rtpHeaderLength(wire)
+	if err != nil {
+		return 0, err
 	}
 	if len(wire) < headerLen+1 {
 		return 0, errors.New("obfs: packet too short for declared extension")
 	}
 
-	// Extract RTP fields for nonce
 	seq := binary.BigEndian.Uint16(wire[2:4])
 	ts := binary.BigEndian.Uint32(wire[4:8])
 	ssrc := binary.BigEndian.Uint32(wire[8:12])
 
-	// Handle padding (P bit)
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
 		padLen := int(wire[len(wire)-1])
@@ -317,7 +419,6 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 		return 0, errors.New("obfs: dst buffer too small")
 	}
 
-	// Build nonce and decrypt
 	nonce := obfsBuildNonce(ssrc, seq, ts)
 	aead, err := getAEAD(key)
 	if err != nil {

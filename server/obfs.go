@@ -30,19 +30,24 @@ type ObfsConfig struct {
 var aeadCache sync.Map
 var wrapCredentialBindings sync.Map
 
-const replayWindowSpan = uint64(4096 * 961)
-const replayWindowMaxEntries = 8192
+const (
+	replayWindowPackets    = uint64(4096)
+	replayWindowMaxEntries = 8192
+	extTimestampLimit      = uint32(1 << 31)
+)
+
+var errObfsRekey = errors.New("obfs: RTP timestamp exhausted, reconnect required")
 
 type replayWindow struct {
 	mu          sync.Mutex
 	seen        map[[12]byte]uint64
 	ssrc        uint32
-	highestTime uint64
+	highest     uint64
 	initialized bool
 }
 
 func (w *replayWindow) accept(wire []byte) bool {
-	if len(wire) < rtpHeaderLen {
+	if len(wire) < rtpHeaderLenLegacy {
 		return false
 	}
 	ssrc := binary.BigEndian.Uint32(wire[8:12])
@@ -54,7 +59,7 @@ func (w *replayWindow) accept(wire []byte) bool {
 	defer w.mu.Unlock()
 	if !w.initialized {
 		w.ssrc = ssrc
-		w.highestTime = uint64(ts)
+		w.highest = 1<<32 | uint64(seq)
 		w.seen = make(map[[12]byte]uint64, 4096)
 		w.initialized = true
 	} else if w.ssrc != ssrc {
@@ -63,23 +68,22 @@ func (w *replayWindow) accept(wire []byte) bool {
 	if _, exists := w.seen[nonce]; exists {
 		return false
 	}
-	base := w.highestTime &^ uint64(0xffffffff)
-	extended := base | uint64(ts)
-	if extended+(1<<31) < w.highestTime {
-		extended += 1 << 32
-	} else if extended > w.highestTime+(1<<31) && extended >= 1<<32 {
-		extended -= 1 << 32
+	index := w.highest&^0xffff | uint64(seq)
+	if index+(1<<15) < w.highest {
+		index += 1 << 16
+	} else if index > w.highest+(1<<15) {
+		index -= 1 << 16
 	}
-	if extended+replayWindowSpan < w.highestTime {
+	if index+replayWindowPackets < w.highest {
 		return false
 	}
-	if extended > w.highestTime {
-		w.highestTime = extended
+	if index > w.highest {
+		w.highest = index
 	}
 	if len(w.seen) >= replayWindowMaxEntries {
-		cutoff := w.highestTime - min(w.highestTime, replayWindowSpan)
-		for value, packetTime := range w.seen {
-			if packetTime < cutoff {
+		cutoff := w.highest - replayWindowPackets
+		for value, packetIndex := range w.seen {
+			if packetIndex < cutoff {
 				delete(w.seen, value)
 			}
 		}
@@ -87,7 +91,7 @@ func (w *replayWindow) accept(wire []byte) bool {
 			return false
 		}
 	}
-	w.seen[nonce] = extended
+	w.seen[nonce] = index
 	return true
 }
 
@@ -114,10 +118,16 @@ func evictAEAD(key []byte) {
 }
 
 type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
+	mu       sync.Mutex
+	initSeq  uint16
+	initTs   uint32
+	count    uint64
+	ext      bool
+	extBase  uint32
+	extStart time.Time
+	extLast  int64
+	lastTs   uint32
+	twcc     uint16
 }
 
 func NewObfsConfig(mode string) (*ObfsConfig, error) {
@@ -139,15 +149,87 @@ func NewObfsConfig(mode string) (*ObfsConfig, error) {
 }
 
 func NewObfsState() (*ObfsState, error) {
-	var buf [6]byte
+	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return nil, err
 	}
+	initTs := binary.BigEndian.Uint32(buf[2:6])
 	return &ObfsState{
 		initSeq: binary.BigEndian.Uint16(buf[0:2]),
-		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
+		initTs:  initTs,
+		lastTs:  initTs,
+		twcc:    binary.BigEndian.Uint16(buf[6:8]),
 	}, nil
+}
+
+func (s *ObfsState) EnableExtension() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ext {
+		return
+	}
+	s.ext = true
+	s.extBase = s.lastTs + 1
+	s.extStart = time.Now()
+	s.extLast = -1
+}
+
+func (s *ObfsState) ExtensionEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ext
+}
+
+type rtpFields struct {
+	seq  uint16
+	ts   uint32
+	ext  bool
+	abs  uint32
+	twcc uint16
+}
+
+func (s *ObfsState) next(payloadType uint8) (rtpFields, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.count
+	s.count++
+	f := rtpFields{seq: s.initSeq + uint16(c)}
+	if !s.ext {
+		f.ts = s.initTs + uint32(c)*960 + uint32(c>>16)
+		s.lastTs = f.ts
+		return f, nil
+	}
+	progress := int64(rtpTicks(time.Since(s.extStart), payloadType))
+	if progress <= s.extLast {
+		progress = s.extLast + 1
+	}
+	if progress >= int64(extTimestampLimit) {
+		return f, errObfsRekey
+	}
+	s.extLast = progress
+	ts := s.extBase + uint32(progress)
+	s.lastTs = ts
+	f.ts = ts
+	f.ext = true
+	f.abs = absSendTime(time.Now())
+	f.twcc = s.twcc
+	s.twcc++
+	return f, nil
+}
+
+func rtpTicks(elapsed time.Duration, payloadType uint8) uint64 {
+	rate := uint64(48000)
+	if payloadType == 96 {
+		rate = 90000
+	}
+	secs := uint64(elapsed / time.Second)
+	nanos := uint64(elapsed % time.Second)
+	return secs*rate + nanos*rate/uint64(time.Second)
+}
+
+func absSendTime(t time.Time) uint32 {
+	frac := uint64(t.Nanosecond()) << 18 / uint64(time.Second)
+	return uint32(uint64(t.Unix())<<18|frac) & 0xffffff
 }
 
 func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
@@ -158,10 +240,43 @@ func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
 	return n
 }
 
-// rtpHeaderLen — bare 12-байтный RTP заголовок, без RFC 8285 extension.
-// Должно совпадать байт-в-байт с go_client/obfs.go — отдельный Go-модуль,
-// общий код не шарится.
-const rtpHeaderLen = 12
+const (
+	rtpHeaderLenFull   = 24
+	rtpHeaderLenLegacy = 12
+)
+
+func putRTPHeader(out []byte, f rtpFields, cfg *ObfsConfig) int {
+	out[0] = 0x80 | 0x20
+	out[1] = cfg.PayloadType & 0x7F
+	binary.BigEndian.PutUint16(out[2:4], f.seq)
+	binary.BigEndian.PutUint32(out[4:8], f.ts)
+	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	if !f.ext {
+		return rtpHeaderLenLegacy
+	}
+	out[0] |= 0x10
+	out[12], out[13], out[14], out[15] = 0xbe, 0xde, 0x00, 0x02
+	out[16] = 0x32
+	out[17], out[18], out[19] = byte(f.abs>>16), byte(f.abs>>8), byte(f.abs)
+	out[20] = 0x51
+	binary.BigEndian.PutUint16(out[21:23], f.twcc)
+	out[23] = 0
+	return rtpHeaderLenFull
+}
+
+func rtpHeaderLength(wire []byte) (int, error) {
+	if wire[0]&0x10 == 0 {
+		return rtpHeaderLenLegacy, nil
+	}
+	if len(wire) < rtpHeaderLenLegacy+4 {
+		return 0, errors.New("obfs: packet too short for declared extension")
+	}
+	return rtpHeaderLenLegacy + 4 + 4*int(binary.BigEndian.Uint16(wire[14:16])), nil
+}
+
+func obfsPeerWantsExtension(wire []byte) bool {
+	return len(wire) > 1 && (wire[0]&0x10 != 0 || wire[1]&0x80 != 0)
+}
 
 // obfsWrapPacket упаковывает payload в RTP-obfs кадр. dst переиспользуется
 // как выходной буфер, если его вместимости хватает (передайте nil, чтобы
@@ -174,15 +289,11 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
-	state.mu.Lock()
-	c := state.count
-	state.count++
-	state.mu.Unlock()
-
-	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
-
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
+	f, err := state.next(cfg.PayloadType)
+	if err != nil {
+		return nil, err
+	}
+	nonce := obfsBuildNonce(cfg.SSRC, f.seq, f.ts)
 	padRand := 0
 	if cfg.PaddingMax > 0 {
 		var rndBuf [1]byte
@@ -192,7 +303,11 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 		padRand = int(rndBuf[0]) % cfg.PaddingMax
 	}
 	padTotal := padRand + 1
-	outLen := rtpHeaderLen + len(payload) + chacha20poly1305.Overhead + padTotal
+	headerLen := rtpHeaderLenLegacy
+	if f.ext {
+		headerLen = rtpHeaderLenFull
+	}
+	outLen := headerLen + len(payload) + chacha20poly1305.Overhead + padTotal
 	out := dst
 	if cap(out) < outLen {
 		out = make([]byte, outLen)
@@ -200,18 +315,14 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 		out = out[:outLen]
 	}
 
-	out[0] = 0x80 | 0x20 // V=2, X=0 (no extension), P=1 (padding present)
-	out[1] = cfg.PayloadType & 0x7F
-	binary.BigEndian.PutUint16(out[2:4], seq)
-	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	putRTPHeader(out, f, cfg)
 
 	aead, err := getAEAD(key)
 	if err != nil {
 		return nil, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	sealed := aead.Seal(out[rtpHeaderLen:rtpHeaderLen], nonce, payload, out[:rtpHeaderLen])
-	padStart := rtpHeaderLen + len(sealed)
+	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
+	padStart := headerLen + len(sealed)
 	if padRand > 0 {
 		if _, err := rand.Read(out[padStart : padStart+padRand]); err != nil {
 			return nil, fmt.Errorf("obfs: padding bytes: %w", err)
@@ -225,11 +336,18 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if len(key) != wrapKeyLen {
 		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
 	}
-	if len(wire) < rtpHeaderLen+1 {
+	if len(wire) < rtpHeaderLenLegacy+1 {
 		return 0, errors.New("obfs: packet too short")
 	}
 	if (wire[0] >> 6) != 2 {
 		return 0, errors.New("obfs: not RTP v2")
+	}
+	headerLen, err := rtpHeaderLength(wire)
+	if err != nil {
+		return 0, err
+	}
+	if len(wire) < headerLen+1 {
+		return 0, errors.New("obfs: packet too short for declared extension")
 	}
 	seq := binary.BigEndian.Uint16(wire[2:4])
 	ts := binary.BigEndian.Uint32(wire[4:8])
@@ -238,12 +356,12 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
 		padLen := int(wire[len(wire)-1])
-		if padLen == 0 || padLen > payloadEnd-rtpHeaderLen {
+		if padLen == 0 || padLen > payloadEnd-headerLen {
 			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
 		}
 		payloadEnd -= padLen
 	}
-	ciphertextLen := payloadEnd - rtpHeaderLen
+	ciphertextLen := payloadEnd - headerLen
 	if ciphertextLen <= chacha20poly1305.Overhead {
 		return 0, errors.New("obfs: no payload")
 	}
@@ -255,14 +373,14 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	plain, err := aead.Open(dst[:0], nonce, wire[rtpHeaderLen:payloadEnd], wire[:rtpHeaderLen])
+	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
 	}
 	return len(plain), nil
 }
 func obfsIsRTPPacket(wire []byte) bool {
-	if len(wire) < rtpHeaderLen+1 {
+	if len(wire) < rtpHeaderLenLegacy+1 {
 		return false
 	}
 	if (wire[0] >> 6) != 2 {
@@ -326,6 +444,7 @@ type wrapPacketConn struct {
 	obfsCfg   *ObfsConfig
 	obfsWrite *ObfsState
 	replay    replayWindow
+	peerExt   int32
 }
 
 func wrapConnectionBindingID(local, remote net.Addr) string {
@@ -351,16 +470,15 @@ func connectionCredentialMatches(conn net.Conn, password string) bool {
 // поэтому 1700 с запасом хватает под len(p)+80.
 var wrapReadBufPool = sync.Pool{
 	New: func() interface{} {
-		b := make([]byte, 1700)
+		b := make([]byte, 1800)
 		return &b
 	},
 }
 
 func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	// Extra space for RTP header (12) + AEAD tag (16) + padding.
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)
-	need := len(p) + 80
+	need := len(p) + 128
 	if cap(*bufPtr) < need {
 		*bufPtr = make([]byte, need)
 	}
@@ -417,6 +535,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if !c.replay.accept(raw) {
 			return 0, addr, errors.New("wrap: replay")
 		}
+		c.notePeerExtension(raw)
 		if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
 			log.Printf("[WRAP] OK: ключ выбран для %s (keys=%d)", addr.String(), c.keys.Count())
 		}
@@ -455,6 +574,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				}
 			}
 			c.obfsWrite = writeState
+			c.notePeerExtension(raw)
 			log.Printf("[WRAP] Обновлен ключ на лету для %s (пароль изменился/обновился)", addr.String())
 			return m2, addr, nil
 		}
@@ -463,7 +583,14 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if !c.replay.accept(raw) {
 		return 0, addr, errors.New("wrap: replay")
 	}
+	c.notePeerExtension(raw)
 	return m, addr, nil
+}
+
+func (c *wrapPacketConn) notePeerExtension(raw []byte) {
+	if obfsPeerWantsExtension(raw) {
+		atomic.StoreInt32(&c.peerExt, 1)
+	}
 }
 
 func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -481,6 +608,9 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		}
 		c.obfsCfg = cfg
 		c.obfsWrite = writeState
+	}
+	if atomic.LoadInt32(&c.peerExt) == 1 {
+		c.obfsWrite.EnableExtension()
 	}
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)
