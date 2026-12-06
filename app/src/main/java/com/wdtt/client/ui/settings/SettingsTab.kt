@@ -722,6 +722,7 @@ fun SettingsTabContent(
             onDismissRequest = { showAppSettingsDialog = false },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
                 dismissOnBackPress = true,
                 dismissOnClickOutside = false
             )
