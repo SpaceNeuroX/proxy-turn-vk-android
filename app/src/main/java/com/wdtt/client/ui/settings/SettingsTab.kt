@@ -743,6 +743,7 @@ fun SettingsTabContent(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .systemBarsPadding()
                         .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 8.dp)
                 ) {
                     Row(
@@ -1854,7 +1855,7 @@ fun SettingsTabContent(
                             Text("Скопировать системный отчёт")
                         }
 
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(32.dp))
                     }
                     }
                 }
