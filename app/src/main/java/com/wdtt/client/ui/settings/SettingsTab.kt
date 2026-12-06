@@ -48,8 +48,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -111,7 +109,6 @@ fun SettingsTab(
     onPaletteChange: (String) -> Unit,
     onConnectRequested: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
-    onAppSettingsVisibleChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -133,7 +130,6 @@ fun SettingsTab(
             onPaletteChange = onPaletteChange,
             onConnectRequested = onConnectRequested,
             onOpenProfiles = onOpenProfiles,
-            onAppSettingsVisibleChange = onAppSettingsVisibleChange,
         )
     }
 }
@@ -152,7 +148,6 @@ fun SettingsTabContent(
     onPaletteChange: (String) -> Unit,
     onConnectRequested: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
-    onAppSettingsVisibleChange: (Boolean) -> Unit = {},
 ) {
     val savedConnectionPassword by settingsStore.connectionPassword.collectAsStateWithLifecycle(initialValue = "")
     val savedManualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
@@ -260,8 +255,6 @@ fun SettingsTabContent(
     var serverDtlsPortInput by rememberSaveable { mutableStateOf("56000") }
     var serverWgPortInput by rememberSaveable { mutableStateOf("56001") }
     var showAppSettingsDialog by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(showAppSettingsDialog) { onAppSettingsVisibleChange(showAppSettingsDialog) }
-    DisposableEffect(Unit) { onDispose { onAppSettingsVisibleChange(false) } }
     val diagState by TunnelManager.diagnostics.collectAsStateWithLifecycle()
     val diagActiveWorkers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
     var showDiagSheet by rememberSaveable { mutableStateOf(false) }
@@ -722,31 +715,20 @@ fun SettingsTabContent(
             onDismissRequest = { showAppSettingsDialog = false },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
                 dismissOnBackPress = true,
-                dismissOnClickOutside = false
+                dismissOnClickOutside = true
             )
         ) {
-            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-            SideEffect {
-                dialogWindow?.let { window ->
-                    window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                    window.setLayout(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
-            }
             Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.surface
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .navigationBarsPadding(),
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .systemBarsPadding()
-                        .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 8.dp)
-                ) {
+                Column(modifier = Modifier.padding(20.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -761,7 +743,7 @@ fun SettingsTabContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
+                            .heightIn(max = 480.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
@@ -1834,7 +1816,7 @@ fun SettingsTabContent(
                             }
                         }
 
-                        Spacer(Modifier.height(32.dp))
+                        Spacer(Modifier.height(12.dp))
                     }
                     }
                 }
