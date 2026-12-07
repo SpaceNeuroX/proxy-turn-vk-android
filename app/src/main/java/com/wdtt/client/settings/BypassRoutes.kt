@@ -77,16 +77,27 @@ object BypassRoutes {
     /** Обрезает список до [MAX_RULES] (сохранение / импорт). */
     fun limitRules(rules: List<String>): List<String> = rules.take(MAX_RULES)
 
-    /** https://whoer.net/ru → whoer.net */
+    /**
+     * https://example.com/ru → example.com, example.com/path → example.com.
+     * IPv4 с `/префиксом` (10.0.0.0/8) остаётся как есть: префикс проверяет
+     * [parseRule], и некорректный (/33) попадает в «не резолвится», а не в /32.
+     */
     fun normalizeRuleInput(raw: String): String {
         var s = raw.trim()
         if (s.isEmpty()) return s
         if (s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)) {
-            s = runCatching {
-                android.net.Uri.parse(s).host?.trim().orEmpty()
-            }.getOrDefault("")
+            s = s.substringAfter("://")
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .substringAfterLast('@')
+                .substringBefore(':')
+                .trim()
             if (s.isEmpty()) return raw.trim()
         } else if ('/' in s) {
+            if (parseIpv4(s.substringBefore('/').trim()) != null) {
+                return s
+            }
             s = s.substringBefore('/').trim()
         }
         return s.trim().trimEnd('.')
@@ -270,7 +281,7 @@ object BypassRoutes {
         )
     }
 
-    private fun parseRule(rule: String): List<Ipv4Cidr>? {
+    internal fun parseRule(rule: String): List<Ipv4Cidr>? {
         parseCidr(rule)?.let { return listOf(it) }
         parseIpWildcard(rule)?.let { return listOf(it) }
         return null
@@ -345,8 +356,7 @@ object BypassRoutes {
             return Ipv4Cidr(ip, 32)
         }
         val ip = parseIpv4(s.substring(0, slash)) ?: return null
-        val prefix = s.substring(slash + 1).toIntOrNull() ?: return null
-        if (prefix !in 0..32) return null
+        val prefix = parseUnsignedInt(s.substring(slash + 1), 32) ?: return null
         return Ipv4Cidr(ip, prefix).networkCidr()
     }
 
@@ -364,8 +374,7 @@ object BypassRoutes {
                 continue
             }
             if (seenStar) return null
-            val o = p.toIntOrNull() ?: return null
-            if (o !in 0..255) return null
+            val o = parseUnsignedInt(p, 255) ?: return null
             network = network or (o.toLong() shl (24 - 8 * i))
             prefix = (i + 1) * 8
         }
@@ -377,18 +386,23 @@ object BypassRoutes {
         if (parts.size != 4) return null
         var ip = 0L
         for (i in 0..3) {
-            val o = parts[i].toIntOrNull() ?: return null
-            if (o !in 0..255) return null
+            val o = parseUnsignedInt(parts[i], 255) ?: return null
             ip = ip or (o.toLong() shl (24 - 8 * i))
         }
         return ip
+    }
+
+    private fun parseUnsignedInt(s: String, max: Int): Int? {
+        if (s.isEmpty() || !s.all { it in '0'..'9' }) return null
+        val v = s.toIntOrNull() ?: return null
+        return if (v in 0..max) v else null
     }
 
     /**
      * 0.0.0.0/0 минус [holes] → компактный список CIDR для AllowedIPs.
      * Гораздо меньше префиксов, чем поштучный subtract+split.
      */
-    private fun complementCidrs(holes: Collection<Ipv4Cidr>): List<Ipv4Cidr> {
+    internal fun complementCidrs(holes: Collection<Ipv4Cidr>): List<Ipv4Cidr> {
         if (holes.isEmpty()) return listOf(Ipv4Cidr.ALL)
 
         // Сводим дыры к непересекающимся диапазонам [start, end]
