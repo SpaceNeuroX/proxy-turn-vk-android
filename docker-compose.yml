@@ -1,0 +1,44 @@
+services:
+  wdtt-server:
+    build: .
+    container_name: wdtt-server
+    restart: unless-stopped
+    network_mode: "service:sing-box"
+    #depends_on:
+    #  sing-box:
+    #    condition: service_healthy
+    devices:
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./data:/data
+    environment:
+      - MAIN_PASSWORD=${MAIN_PASSWORD}
+      - ADMIN_TG_ID=${ADMIN_TG_ID}
+      - BOT_TOKEN=${BOT_TOKEN}
+  sing-box:
+    image: ghcr.io/sagernet/sing-box
+    container_name: sing-box
+    restart: unless-stopped
+    network_mode: host
+    #ports:
+    #  - "56000:56000/udp"
+    #extra_hosts:
+    #  - "host.docker.internal:host-gateway"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    volumes:
+      - ./sb-conf.json:/etc/sing-box/config.json
+    command: ["run", "-c", "/etc/sing-box/config.json"]
+    #healthcheck:
+    #  test: ["CMD", "nc", "-z", "127.0.0.1", "1080"]
+    #  interval: 5s
+    #  timeout: 3s
+    #  retries: 5

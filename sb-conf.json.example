@@ -1,0 +1,52 @@
+{
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "wdtt-sb-tun",
+      "address": ["172.26.10.1/30"],
+      "mtu": 1400,
+      "auto_route": true,
+      "auto_redirect": true,
+      "strict_route": false,
+      "include_interface": [
+        "wdtt0", "wdttraw0"
+      ],
+      "stack": "system",
+      "endpoint_independent_nat": true
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "socks",
+      "tag": "proxy",
+      "server": "127.0.0.1",
+      "server_port": 1080
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "dns": {
+    "servers": [
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ],
+
+    "final": "local"
+  },
+  "route": {
+    "rules": [
+      { "port": [56000, 56001, 56003], "outbound": "direct"},
+      { "protocol": "dns", "action": "hijack-dns" },
+      { "port": 53, "action": "hijack-dns" },
+      { "ip_is_private": true, "outbound": "direct" }
+    ],
+    "auto_detect_interface": true,
+    "default_domain_resolver": "local",
+    "final": "proxy"
+  }
+}
